@@ -5,9 +5,10 @@ rem MSYS2 shell has to be opened. Whatever the build needs and this machine
 rem lacks is installed first: MSYS2 itself (through winget), then the CLANG64
 rem packages. See docs/WINDOWS.md.
 rem
-rem Usage: scripts\build.bat [--regen] [--release]
-rem   --regen    lift default.xbe again from scratch
-rem   --release  configure a Release build (only when build\ is new)
+rem Usage: scripts\build.bat [--regen] [--release] [--lift-only]
+rem   --regen      lift default.xbe again from scratch
+rem   --release    configure a Release build (only when build\ is new)
+rem   --lift-only  stop before compiling the game (scripts\release.bat)
 rem
 rem MSYS2 is looked for in %MSYS2_ROOT%, else C:\msys64 (where winget puts it).
 setlocal EnableExtensions
@@ -26,18 +27,21 @@ set "INSTALL=git %P%clang %P%cmake %P%ninja %P%pkgconf %P%sdl2-compat %P%python 
 set "NEED=git %P%clang %P%cmake %P%ninja %P%pkgconf %P%SDL2 %P%python %P%python-capstone"
 
 set "ARGS="
+set "LIFT_ONLY="
 :parse
 if "%~1"=="" goto parsed
 if /i "%~1"=="-h" goto usage
 if /i "%~1"=="--help" goto usage
+if /i "%~1"=="--lift-only" set "LIFT_ONLY=1"
 set "ARGS=%ARGS% %1"
 shift
 goto parse
 
 :usage
-echo Usage: scripts\build.bat [--regen] [--release]
-echo   --regen    lift default.xbe again from scratch
-echo   --release  configure a Release build (only when build\ is new)
+echo Usage: scripts\build.bat [--regen] [--release] [--lift-only]
+echo   --regen      lift default.xbe again from scratch
+echo   --release    configure a Release build (only when build\ is new)
+echo   --lift-only  stop before compiling the game (scripts\release.bat)
 echo The first run installs what is missing: MSYS2 (with winget) and its build
 echo packages. MSYS2 is looked for in %%MSYS2_ROOT%%, else C:\msys64.
 exit /b 0
@@ -98,6 +102,7 @@ set "SCRIPT=%HERE%build.sh"
 set "SCRIPT=%SCRIPT:\=/%"
 "%BASH%" -l "%SCRIPT%" %ARGS%
 if errorlevel 1 goto fail
+if defined LIFT_ONLY exit /b 0
 echo.
 echo Done. The game: %ROOT%\build\bin\thug.exe
 exit /b 0

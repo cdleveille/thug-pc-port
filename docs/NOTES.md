@@ -269,6 +269,18 @@ Facts about the binary and the decisions made around it. Keep this current.
   - Jobs are capped by the container's memory, about 700 MB each: the
     largest lifted chunk peaks at about 320 MB in clang, and Docker
     Desktop's VM has 8 GB by default.
+- **2026-12-26: Windows releases are built by `scripts\release.bat`** with the
+  toolchain `scripts\build.bat` installs, in a build tree of their own
+  (`build/release-build-windows`). No container: the C runtime is Windows' own
+  (UCRT), so there is no floor like glibc's.
+  - The DLLs are copied from the toolchain into the empty release folder, and
+    `scripts/release/package-windows.sh` refuses a release in which any
+    executable or DLL imports something that is neither there nor on its list
+    of Windows' DLLs. Each DLL's MSYS2 package, version and licence go into
+    `licenses/`.
+  - The version comes from MSYS2's git with `core.autocrlf=true`: it does not
+    read Git for Windows' settings, and without that one it takes every file
+    checked out with CRLF for a change ("-dirty").
 - **2026-12-26: The vertex stage runs on the GPU.** The owner's report: the
   frame rate falls when the camera turns towards the middle of New Jersey.
   Such a frame was CPU-bound on one thread, the executor's, which the game

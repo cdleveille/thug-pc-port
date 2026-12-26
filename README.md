@@ -211,6 +211,26 @@ The script stops if the executable would need a newer glibc or a library
 beyond glibc, or if SDL was built without one of its desktop or sound back
 ends.
 
+## Windows release
+
+```
+scripts\release.bat
+```
+
+This builds a copy of the game for other Windows 10 and 11 PCs, from any
+shell. It uses the same MSYS2 toolchain as `scripts\build.bat`, which it runs
+first (`--lift-only`) to install what is missing and lift `default.xbe`; it
+needs no Docker. The result is in `build\release\`:
+
+| | |
+|---|---|
+| `thug-pc-port-<version>-windows-x86_64\` | `thug.exe` and its DLLs, a `README.txt` for players, `licenses\`, and an empty `game\` for their disc image |
+| `thug-pc-port-<version>-windows-x86_64.zip` (and `.sha256`) | the same folder, to upload |
+| `thug-pc-port-<version>-windows-x86_64.debug` | the debug info, kept back, for `gdb` |
+
+The script stops if the executable or one of its DLLs needs a DLL that is
+neither in the release nor part of Windows.
+
 ## Credits
 
 - [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) by sp00nz and its

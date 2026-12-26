@@ -76,6 +76,9 @@ so a fresh machine needs nothing but the repository and the disc image:
   The check asks for `SDL2`, which sdl2-compat provides, so either counts;
   gdb is installed with the rest but not checked.
 
+`scripts\release.bat` builds the release for players into `build\release\`
+with the same toolchain (README, "Windows release").
+
 It never updates an installed toolchain by itself; `pacman -Syu` in an
 MSYS2 shell does that. A DLL that an update replaced reaches `build\bin` at
 the next link of `thug.exe`; the copy there keeps working meanwhile.
