@@ -603,13 +603,12 @@ static void draw_settings(const Nv2aGlFrameInfo &fi, int dw, int dh)
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Display server");
         help_marker("How the game talks to your desktop. Wayland is the default. "
-                    "X11 runs the game through XWayland on a Wayland desktop. With "
-                    "NVIDIA's driver X11 is faster (about 10% more frames per "
-                    "second measured): only there can the driver do its OpenGL "
-                    "work on a thread of its own. With fractional display "
-                    "scaling, X11 can look softer if your desktop scales X11 "
-                    "programs itself. Applies after a restart; if the chosen one "
-                    "is not available, the game uses the other.");
+                    "X11 runs the game through XWayland on a Wayland desktop. Both "
+                    "are equally fast: X11 is there in case Wayland gives you "
+                    "trouble. With fractional display scaling, X11 can look "
+                    "softer if your desktop scales X11 programs itself. Applies "
+                    "after a restart; if the chosen one is not available, the "
+                    "game uses the other.");
         ImGui::SameLine(label_w);
         ImGui::SetNextItemWidth(-1);
         if (ImGui::BeginCombo("##dispserver", k_names[x11])) {

@@ -6,6 +6,8 @@
  *     so the dispatcher sets up first;
  *   - after it, a constant uploaded either way reads back the same, with
  *     _CONSTANT_LOAD and the auto-increment across rows behaving alike;
+ *   - a whole packet of them at once (nv2a_pb_exec_run) does too, and one that
+ *     changes nothing leaves nv2a_vsh_constants_serial() alone;
  *
  * Then both are timed on a stream of constant words; the times are printed,
  * not checked. Harness as tests/nv2a_ffp_backend, without a back end. */
@@ -53,6 +55,7 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
 
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
+extern int nv2a_pb_exec_run(uint32_t method, int repeat, const uint32_t *w, uint32_t n);
 
 static int s_fail;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); s_fail = 1; } } while (0)
@@ -86,6 +89,7 @@ int main(void)
 
     /* Nothing has reached the dispatcher yet: the short path declines. */
     CHECK(nv2a_pb_exec_constant_word(0x0B80, 0) == 0);
+    CHECK(nv2a_pb_exec_run(0x0B80, 0, &(uint32_t){ 0 }, 1) == 0);
     nv2a_pb_exec_method(0, 0x0100, 0);                   /* NOP: the setup runs */
 
     /* Twelve rows each way -- more than one 32-word method run -- into
@@ -99,6 +103,37 @@ int main(void)
             CHECK(a[k] == b[k]);
             CHECK(a[k] == 1.0f + (float)(r * 4 + k));
         }
+    }
+
+    /* Packets: 32 words from row 60, then 7 more from the middle of the method
+     * range, which go where the first ones stopped; and past the last row. */
+    {
+        uint32_t w[32], i, serial;
+
+        for (i = 0; i < 32; i++)
+            w[i] = f2u(200.0f + (float)i);
+        nv2a_pb_exec_method(0, 0x1EA4, 60);
+        serial = nv2a_vsh_constants_serial();
+        CHECK(nv2a_pb_exec_run(0x0B80, 0, w, 32) == 1);
+        CHECK(nv2a_vsh_constants_serial() != serial);
+        CHECK(nv2a_pb_exec_run(0x0BA0, 0, w, 7) == 1);
+        for (i = 0; i < 39; i++)
+            CHECK(nv2a_vsh_constant(60 + i / 4)[i & 3] == 200.0f + (float)(i % 32));
+        /* The next word goes on from there, by either path. */
+        CHECK(nv2a_pb_exec_constant_word(0x0B80, f2u(5.0f)) == 1);
+        CHECK(nv2a_vsh_constant(69)[3] == 5.0f);
+
+        nv2a_pb_exec_method(0, 0x1EA4, 60);
+        serial = nv2a_vsh_constants_serial();
+        CHECK(nv2a_pb_exec_run(0x0B80, 0, w, 32) == 1);          /* the same again */
+        CHECK(nv2a_vsh_constants_serial() == serial);
+
+        nv2a_pb_exec_method(0, 0x1EA4, 190);
+        CHECK(nv2a_pb_exec_run(0x0B80, 0, w, 32) == 1);          /* 8 of them fit */
+        CHECK(nv2a_vsh_constant(191)[3] == 207.0f);
+
+        CHECK(nv2a_pb_exec_run(0x0B80, 1, w, 4) == 0);           /* not a packet of */
+        CHECK(nv2a_pb_exec_run(0x0BF0, 0, w, 8) == 0);           /* constants alone */
     }
 
     /* Timing: 20 million constant words each way, in 32-word runs from

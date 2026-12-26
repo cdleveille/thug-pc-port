@@ -100,7 +100,10 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_TEX_BILINEAR=1` | off | CPU rasteriser blends the four nearest texels instead of taking the nearest. | `nv2a_pb_exec.c` |
 | `RECOMP_TEX_ANISO=8\|16` | off | Anisotropic filtering on the CPU rasteriser; implies `RECOMP_TEX_BILINEAR`. Slower. | `nv2a_pb_exec.c` |
 | `RECOMP_STRIP_ALT_WINDING` | off | Odd triangles of a strip keep the strip's winding, as on hardware. | `nv2a_pb_exec.c` |
-| `RECOMP_PB_CONST_FAST=0` | on | Sends every `SET_TRANSFORM_CONSTANT` word through the general dispatcher. | `nv2a_pb_exec.c` |
+| `RECOMP_PB_CONST_FAST=0` | on | Sends every word of the bulk packets (transform constants, inline vertices, indices, vertex-array registers) through the general dispatcher. | `nv2a_pb_exec.c` |
+| `RECOMP_PB_RAW=0` | on | Transforms every batch on the CPU, without offering it to the back end's `draw_raw` first. | `nv2a_pb_exec.c` |
+| `RECOMP_PB_CAPTURE=<dir>` | off | Writes a frame's pushbuffer, memory and state to `<dir>/frame_<flip>.pbc` when `<dir>/go` appears, for replay. The file is game content. | `nv2a_pb_capture.c` |
+| `RECOMP_PB_CAPTURE_FRAMES=N` | 1 | With the above: frames per capture. | `nv2a_pb_capture.c` |
 | `RECOMP_RASTER_TEST` | off | Bring-up aid: draws a magenta triangle after every clear, to prove the rasteriser and presenter work. | `nv2a_pb_exec.c` |
 | `RECOMP_FFP_TRACE` | off | Matrix and first vertices of the first fixed-function batches. | `nv2a_pb_exec.c` |
 | `RECOMP_VSH_TRACE=N` | 0 | Prints N vertex-program batches. | `nv2a_pb_exec.c` |

@@ -17,8 +17,10 @@
  * Fixed-function, pre-transformed and vertex-program batches all arrive the
  * same way: the executor transforms fixed-function vertices itself, runs
  * vertex programs on the CPU (nv2a_vsh_interp.c) and clips at the near plane,
- * so a back end only ever sees surface pixels. Blend, depth, alpha, cull and
- * stencil state arrive in Nv2aRenderState.
+ * so a back end sees surface pixels. One that would rather run the vertex stage
+ * on a GPU adds draw_raw, and is offered those batches first as the title
+ * stored them. Blend, depth, alpha, cull and stencil state arrive in
+ * Nv2aRenderState.
  *
  * A batch carries the register-combiner state (nv2a_combiner.h) and every
  * texture stage the title programmed, so a back end can evaluate the pixel
@@ -33,6 +35,7 @@
 #include <stdint.h>
 
 #include "nv2a_combiner.h"
+#include "nv2a_vs_glsl.h"
 
 /* The colour surface being drawn into, in real (anti-aliased) pixels.
  * aa_sx/aa_sy give the anti-aliasing factor, so width/aa_sx is the logical
@@ -140,6 +143,49 @@ typedef struct {
     uint32_t              index_count;
 } Nv2aBatch;
 
+/* One vertex attribute of a raw batch: where it sits in a vertex, its NV097
+ * type nibble (0 D3DCOLOR, 1 short normalised, 2 float, 4 unsigned byte
+ * normalised, 5 short, 6 packed 11:11:10) and its component count, 0 when the
+ * vertex shader takes nothing from an array for it. */
+typedef struct {
+    uint16_t offset;
+    uint8_t  type, size;
+} Nv2aRawAttr;
+
+/* A batch before its vertices are transformed, for a back end that runs the
+ * vertex stage itself (draw_raw below): the title's own vertex array and
+ * indices, the vertex shader that turns them into what Nv2aVertex holds
+ * (nv2a_vs_glsl.h), and that shader's uniforms.
+ *
+ * A serial changes whenever what it covers may have changed, so a back end
+ * redoes only that; an unchanged serial means nothing in it did. All pointers
+ * are the executor's or guest memory, good until draw_raw returns. */
+typedef struct {
+    /* The pixel side, as draw() takes it, less the vertices. */
+    const Nv2aSurface *surface;
+    const Nv2aBatch   *pixel;
+    uint32_t           pixel_serial;
+
+    uint32_t           prim;             /* 5 triangles, 6 strip, 7 fan */
+    const uint32_t    *indices;          /* NULL: first, first + 1, ... */
+    uint32_t           index_count;
+    uint32_t           first;            /* the lowest index */
+    uint32_t           vertex_count;     /* vertices from it to the highest */
+    const uint8_t     *vertices;         /* vertex `first` */
+    uint32_t           vertex_bytes;     /* from there to the last one's end */
+    uint32_t           stride;
+    Nv2aRawAttr        attr[16];
+    uint32_t           layout_serial;    /* stride and attr */
+
+    const Nv2aVsKey   *vs;
+    uint64_t           vs_hash;          /* nv2a_vs_key_hash(vs) */
+    uint32_t           vs_serial;
+    const Nv2aVsHead  *head;
+    const float      (*constants)[4];    /* vs->constants of them */
+    const float      (*current)[4];      /* 16; read when vs->current is not 0 */
+    uint32_t           constants_serial; /* head, constants and current */
+} Nv2aRawBatch;
+
 typedef struct {
     /* flags: CLEAR_SURFACE bits (Z 0x1, stencil 0x2, colour 0xF0).
      * zstencil: SET_ZSTENCIL_CLEAR_VALUE (depth in the top 24 bits for Z24S8). */
@@ -150,6 +196,12 @@ typedef struct {
     /* NV2A_BACKEND_*: what the back end takes beyond the basic contract.
      * Zero (as a three-member initialiser leaves it) is the basic one. */
     uint32_t flags;
+    /* Optional. A batch the title's vertex program or the fixed-function unit
+     * would transform, offered before the executor does it. Returns 1 if the
+     * back end drew it, 0 to have it transformed here and passed to draw().
+     * Screen-space batches and points are never offered. RECOMP_PB_RAW=0
+     * offers none. */
+    int (*draw_raw)(const Nv2aRawBatch *b);
 } Nv2aBackend;
 
 /* Nv2aBackend.flags: draw() takes indexed batches (Nv2aBatch.indices). */

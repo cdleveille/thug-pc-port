@@ -27,10 +27,121 @@ the next step. Record failures here as well as successes.
 - [x] Widescreen (native 16:9, Hor+) and native resolution
 - [x] Unlocked frame rate with real-time game logic
 - [ ] Shadows (depth textures)
-- [ ] 60 fps or better in the heaviest views (vertex programs still run on
-  the CPU)
+- [x] 60 fps or better in the heaviest views (measured in New Jersey and
+  eight other levels on an i9-10900K with an RTX 4080; other machines to come)
 
 ## Log
+
+### 2026-12-26: things that ran too fast at high frame rates
+
+- **Owner report:** a smooth 240 fps nearly everywhere, but the pause menu's
+  skateboard and the stars over the story's goal people turn too fast there.
+- **Causes:** two. The stars turn by an angle a frame. The board is turned by a
+  script that waits one "game frame" between steps, and a game frame was any
+  frame.
+- **Fixed** (OVERRIDES), with others of the kind found by looking for them
+  (NOTES, "What the game counts in frames"). Measured before and after:
+
+  | What | At 60 fps | At 240, before | At 240, now |
+  |---|---|---|---|
+  | Pause menu's board | 3.75 rad/s | 14.94 | 3.75 (3.75 at 494 fps) |
+  | Stars over goal people | 9.60 rad/s | 34.96 (at 219 fps) | 9.60 |
+  | Camera zoom, error closed | 3.88 /s | 13.98 | 3.88 |
+  | Light on characters | 1.16-1.25 /s | 4.91 | 1.18 |
+  | Particles emitted at 50 /s | 48.6-49.8 /s | 179 | 50.0 |
+
+  The board and the stars move on every frame. With the original timing the
+  new camera and light functions gave the originals' results bit for bit
+  (6,000 calls).
+- **Open:** a light flare still fades quicker at high frame rates
+  (NOTES). Driving, walking, other levels and most menus were not looked at.
+  - [ ] Playtest: the board, the stars, tricks (late ollies too: their window is
+    back to the console's length) and the camera at 240 fps.
+
+### 2026-12-26: performance: the GPU does the vertex work, a GL thread
+
+- **Owner report:** the frame rate falls hard when the player turns towards
+  the middle of some levels, New Jersey for one, and is fine at the edge
+  facing out. CPU or GPU?
+- **Answer** (captured frames, i9-10900K, RTX 4080): the CPU, on one thread.
+  The game submits the whole town even when a wall hides it, the executor took
+  every vertex through an interpreter, and the game waits for the executor:
+  16.7 ms of a frame there, against 4.2 at the edge. The GPU came second, with
+  5 to 7 ms at 1080p and up to 19 at 4K, where it was the limit in most views.
+- **Changed** (NOTES, the entries of this date):
+  - the GPU runs the title's vertex programs and the fixed-function unit;
+  - each pixel setup has a fragment shader of its own, instead of one that
+    interprets the register combiners at every pixel;
+  - shaders are made in the idle time of frames, vertex and pixel stages
+    apart, and something slower draws the same picture until they are there;
+  - GL calls go through a thread of their own.
+- **Result**, captured frames replayed without a cap, 4x MSAA, the renderer
+  before this work and after it:
+
+  | View | 1080p | 4K |
+  |---|---|---|
+  | New Jersey, edge, facing out | 214 -> 1,214 fps | 82 -> 449 fps |
+  | New Jersey, towards the town | 53 -> 205 fps | 54 -> 218 fps |
+  | New Jersey, facing a wall, town behind it | 66 -> 299 fps | 65 -> 293 fps |
+  | Slowest of four views each in eight other levels | 65-122 -> 286-657 fps | |
+
+  The executor's part is 5.4-7.4 times faster in New Jersey, the GPU's 3.1-5.5
+  times. In live runs of one scripted route, old and new in turn, views of
+  1,200-1,600 draws went from 61-70 to 254-255 fps.
+- **Found on the way:**
+  - **San Diego's fountain had no water.** THUG sends each particle as a quad
+    of 12-byte vertices in the pushbuffer. The toolkit counted a pair of
+    shorts as 8 bytes, read three vertices, and drew nothing, after 1.6 ms of
+    transforms. Fixed; the water is there, and the view is faster with it than
+    it was without.
+  - **Menus stood still above 1,000 fps**, and script timers ran slow at any
+    rate above 60: ten places in the game count whole milliseconds a frame and
+    drop the rest (OVERRIDES, `0x001741F0`).
+- **Checked:** 60 captured frames (New Jersey, eight other levels, the menus,
+  an intro movie, the story's first cutscene), old renderer against new, pixel
+  by pixel: apart from the fountain, 171 of 249 million pixels differ by more
+  than 2 of 255. The same picture with every fallback switched on in turn, with
+  X11 and Wayland, on Mesa's llvmpipe (the shader tests), and in a Windows
+  build under Wine. New tests: `ps-glsl`, `gl-programs`, `gl-thread`,
+  `gl-thread-list` here, and `nv2a_vs_glsl`, `nv2a_pb_capture`,
+  `nv2a-raw-batch` in the toolkit.
+  A run of 145,000 frames (random input, no cap) did not leak memory. Two code
+  reviews: what they found, sequences THUG does not send and fallbacks that did
+  not work, is fixed but for the last item below, the executor's part with
+  tests.
+- **Open: for the owner's playtest.** Nothing here was played by hand.
+  - [x] New Jersey, turning towards the town, and the other levels that used to
+    drop: a smooth 240 fps with vsync "pretty much anywhere" (owner,
+    2026-12-26).
+  - [ ] The first visit to a level: a few late frames while its shaders are
+    made, once per machine and driver version. Does it bother?
+  - [ ] Signs, posters, trim and boarded windows while the camera moves (the
+    factory across New Jersey's river, the "NO PARKING" sign): flicker would
+    mean the two vertex paths disagree somewhere.
+  - [ ] Effects made of particles. The kind San Diego's fountain uses never drew
+    before, so others may show up for the first time; only the fountain was
+    looked at. Do they look as they should?
+  - [ ] Menus, goal timers and script timing with the frame rate unlocked.
+  - [ ] The story after its first cutscene.
+  - If something looks wrong: F10 there (captures and log), then the same place
+    with `THUG_GL_RAW=0` (vertices on the CPU), `THUG_GL_SPECIALIZE=0` (the one
+    general fragment shader) and `THUG_GL_THREAD=0`, one at a time. The one that
+    cures it is where to look.
+- **Open: to do.**
+  - [ ] Windows itself: a build, `ctest` and a playtest (`docs/WINDOWS.md`, "Still
+    open"). Only a cross-compiled build under Wine was tried.
+  - [ ] AMD and Intel GPUs, on either system: never tried. Before that, give the
+    varyings between separately linked stages explicit locations
+    (`gl_programs.c`): they match by name, which NVIDIA and Mesa's llvmpipe
+    accept and other drivers may be less good at. `THUG_GL_SEPARATE=0` avoids
+    the question.
+  - [ ] If first visits stutter too much: keep the shader keys a player's own
+    machine has met in a file and make those shaders while a level loads. (A
+    list cannot be shipped: the keys hold the game's vertex programs.)
+  - [ ] Offer the toolkit's general fixes upstream (NOTES, "Toolkit changes"),
+    the size of inline vertices first.
+  - Known and left: with linked pairs only, a pair the driver refuses to link
+    keeps the general fragment shader for good; the same picture, slower.
 
 ### 2026-11-13: flickering signs and buildings: culling on
 

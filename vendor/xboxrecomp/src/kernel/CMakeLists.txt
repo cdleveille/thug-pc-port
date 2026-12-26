@@ -28,8 +28,10 @@ set(KERNEL_SOURCES
     recomp_diff.c
     nv2a_pb_scan.c
     nv2a_pb_exec.c
+    nv2a_pb_capture.c
     nv2a_flip_hold.c
     nv2a_vsh_interp.c
+    nv2a_vs_glsl.c
     nv2a_combiner.c
 )
 

@@ -130,11 +130,26 @@ console one).
 - **Performance in levels.** The 2026-11-11 gap to Linux was mostly the
   C runtime: an uncached `getenv` per draw and MinGW's `isfinite` (fixed
   2026-11-12 with other executor work, BRINGUP). Headless 1080p in New
-  Jersey, uncapped, the executor now costs about 130 ns per index (from 205)
-  and frames take about 12 ms per 1,000 draws (from 18). What is left is
-  CPU vertex work, about half of every walk: the next step is vertex
-  programs and the fixed-function transform as GPU shaders, as Black's SDK
-  does (NOTES decision log).
+  Jersey, uncapped, the executor then cost about 130 ns per index (from 205)
+  and frames took about 12 ms per 1,000 draws (from 18). What was left was
+  CPU vertex work, about half of every walk. Since 2026-12-26 the GPU does
+  that, each combiner setup has its own fragment shader, and the GL calls run
+  on a thread of their own (NOTES decision log). **Not run on Windows yet:** a
+  Windows build cross-compiled on Linux (llvm-mingw) and run under Wine drew
+  fourteen captured frames like the Linux build and passed `ctest`'s tests,
+  and the heaviest view went from 18.2 to 3.5 ms of walk, 50 to 199 fps. On
+  Windows itself it still needs a build, a playtest, and the checks that are
+  quick there:
+  - `ctest --test-dir build` (`ps-glsl` and `gl-programs` draw with the real
+    driver), and the toolkit's `tests/nv2a_vs_glsl`, which compares the GPU's
+    vertices with the CPU's to the last bit. Windows drivers were not tried;
+    one without `GL_ARB_gpu_shader5` divides less exactly, and decals might
+    flicker there.
+  - The same place with `THUG_GL_RAW=0`, `THUG_GL_SPECIALIZE=0` and
+    `THUG_GL_THREAD=0` (the old paths): the same picture, slower. If shaders
+    are the trouble, `THUG_GL_SEPARATE=0` links them in pairs.
+  - How the first minute in a new level feels, while the driver compiles
+    (`THUG_GL_STATS=1`: "shaders N, M waiting").
 - **Pad hotplug and rumble** through XInput: a connected pad was found on
   port 1 at start-up; plugging, unplugging and rumble need hands.
 - **gdb attach:** `THUG_DEBUG_ATTACH` is Linux-only; MSYS2's `gdb -p` should
@@ -174,8 +189,6 @@ console one).
 
 ## Known open items carried over from Linux
 
-- Face culling stays off (`RECOMP_GL_NO_CULL=1`).
 - Shadows are not drawn.
-- Vertex programs run on the CPU, so the heaviest views fall below 60 fps.
 - The owner thinks the glass shards still fall a little slowly, though that
   is the game's own gravity (NOTES "Glass shatter"). Left as is.

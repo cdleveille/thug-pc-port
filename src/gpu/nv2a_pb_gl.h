@@ -38,8 +38,12 @@
  * carries on as before). Safe to call on a host without a display. */
 int nv2a_pb_gl_init(void);
 
-/* [thug] Once SDL video has picked its driver, before its first window:
- * NVIDIA's threaded optimisations, with X11 only (Linux). */
+/* [thug] With THUG_GL_THREAD=0 (no GL thread of our own, gl_thread.h), ask the
+ * driver for its own: Mesa's glthread, NVIDIA's threaded optimisations on X11.
+ * Linux only: on Windows the driver's control panel owns that setting. Settings
+ * already in the environment win. Called at start-up, before anything can load
+ * the driver, and again once SDL video has picked its driver and before its
+ * first window, which is when NVIDIA's can be decided. */
 void nv2a_pb_gl_driver_thread(void);
 
 /* [thug] Direct presentation (Linux and Windows). The back end draws every surface at an
@@ -112,6 +116,19 @@ void  nv2a_pb_gl_request_recording(void);
 /* Called on the executor's thread after each frame is blitted to the window
  * and before the swap, with the default framebuffer bound and its size. */
 void  nv2a_pb_gl_set_overlay(void (*fn)(int dw, int dh));
+
+/* [thug] For replays (src/host/replay.h), on the executor's thread. Write the
+ * next frame presented to `path` as PPM, at the internal resolution. */
+void  nv2a_pb_gl_dump_next(const char *path);
+/* The GPU's own milliseconds for one call of pass() (a frame), the median of
+ * n: a filler job queued first keeps the GPU busy while the CPU submits, so no
+ * idle time is counted, as it is in THUG_GL_STATS' figure whenever the CPU is
+ * the slower of the two. */
+double nv2a_pb_gl_measure_gpu(void (*pass)(void), int n);
+
+/* Programs waiting to be compiled (gl_programs.h); batches that want one are
+ * drawn another way meanwhile. */
+unsigned nv2a_pb_gl_shaders_pending(void);
 
 typedef struct {
     float    fps, frame_ms;                /* over the last half second */

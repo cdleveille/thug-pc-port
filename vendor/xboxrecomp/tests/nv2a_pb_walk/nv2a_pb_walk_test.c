@@ -5,7 +5,9 @@
  * The executor and the guest memory are stubbed: the memory is a small buffer
  * standing in for the contiguous window (physical address P is read at
  * 0x80000000 | P, as the walk does), and the executor records what it was
- * given. */
+ * given. A packet of several parameters is offered to it whole first
+ * (nv2a_pb_exec_run); the stub takes those of one method, and declines the
+ * rest, which then arrive word by word. */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -52,6 +54,24 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
 {
     (void)method; (void)param;
     return 0;
+}
+/* Whole packets: taken for this method only. */
+static uint32_t s_takes_runs_of;
+static struct { uint32_t method, n, first, last; int repeat; } s_run;
+static int s_runs, s_run_offers;
+
+int nv2a_pb_exec_run(uint32_t method, int repeat, const uint32_t *w, uint32_t n)
+{
+    s_run_offers++;
+    if (method != s_takes_runs_of)
+        return 0;
+    s_run.method = method;
+    s_run.repeat = repeat;
+    s_run.n = n;
+    s_run.first = w[0];
+    s_run.last = w[n - 1];
+    s_runs++;
+    return 1;
 }
 void nv2a_pb_exec_report(void) {}
 void xbox_Nv2aAckBusyBits(void) {}
@@ -278,6 +298,48 @@ int main(void)
         CHECK(nv2a_pb_scan_to_put(0x1020, 0x1208) == 0x1208);
         CHECK(s_n == n0 + 1);
         expect(n0, 0x0A00, 91);
+    }
+
+    /* Whole packets. One the executor takes is not repeated word by word; the
+     * walk goes on behind it. One word, or another subchannel, is not offered. */
+    {
+        uint32_t nv2a_pb_scan_to_put(uint32_t from_phys, uint32_t put_phys);
+        int nv2a_pb_scan_seen(uint32_t subch, uint32_t method);
+        int n0 = s_n, offers;
+        uint32_t i;
+
+        s_takes_runs_of = 0x1800;
+        put(0x1300, 0x40000000u | (5u << 18) | 0x1800u);   /* the same method */
+        for (i = 0; i < 5; i++)
+            put(0x1304 + 4 * i, 100 + i);
+        put(0x1318, hdr(1, 0, 0x17FC)); put(0x131C, 0);
+        CHECK(nv2a_pb_scan_to_put(0x1300, 0x1320) == 0x1320);
+        CHECK(s_runs == 1 && s_run.repeat && s_run.n == 5);
+        CHECK(s_run.first == 100 && s_run.last == 104);
+        CHECK(s_n == n0 + 1);
+        expect(n0, 0x17FC, 0);
+        CHECK(nv2a_pb_scan_seen(0, 0x1800) && nv2a_pb_scan_seen(0, 0x17FC));
+        CHECK(!nv2a_pb_scan_seen(0, 0x1804));
+
+        /* Increasing methods: each counts as seen, by its own number. */
+        s_takes_runs_of = 0x0B80;
+        put(0x1320, hdr(3, 0, 0x0B80));
+        put(0x1324, 1); put(0x1328, 2); put(0x132C, 3);
+        CHECK(nv2a_pb_scan_to_put(0x1320, 0x1330) == 0x1330);
+        CHECK(s_runs == 2 && !s_run.repeat && s_run.n == 3 && s_run.last == 3);
+        CHECK(s_n == n0 + 1);
+        CHECK(nv2a_pb_scan_seen(0, 0x0B80) && nv2a_pb_scan_seen(0, 0x0B88));
+        CHECK(!nv2a_pb_scan_seen(0, 0x0B8C));
+
+        offers = s_run_offers;
+        put(0x1330, hdr(1, 0, 0x0B80)); put(0x1334, 4);
+        put(0x1338, hdr(2, 3, 0x0B80)); put(0x133C, 5); put(0x1340, 6);
+        CHECK(nv2a_pb_scan_to_put(0x1330, 0x1344) == 0x1344);
+        CHECK(s_run_offers == offers && s_runs == 2 && s_n == n0 + 4);
+        expect(n0 + 1, 0x0B80, 4);
+        expect(n0 + 3, 0x0B84, 6);
+        CHECK(s_seen[n0 + 3].subch == 3);
+        s_takes_runs_of = 0;
     }
 
     if (!s_fail)

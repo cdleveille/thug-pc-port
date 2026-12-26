@@ -23,6 +23,7 @@
  *                   image to unpack there (default: game/ next to the
  *                   executable, or in the tree above it; src/host/launch.h)
  *   THUG_LOG        log file, or "-" for stderr as it is (src/host/launch.h)
+ *   THUG_REPLAY     captured frames to draw instead of booting (src/host/replay.h)
  *   RECOMP_*        toolkit switches; see
  *                   vendor/xboxrecomp/docs/runtime/environment-variables.md
  */
@@ -57,6 +58,7 @@
 #include "host/controls.h"
 #include "host/launch.h"
 #include "host/prof_sampler.h"
+#include "host/replay.h"
 #include "host/restart.h"
 #include "ui/settings.h"
 
@@ -381,6 +383,8 @@ static int thug_guest_main(void)
     g_xbox_mem_offset = xbox_GetMemoryOffset();
     fprintf(stderr, "[thug] Xbox memory mapped, offset 0x%llX\n",
             (unsigned long long)g_xbox_mem_offset);
+    if (thug_replay_wanted())
+        return thug_replay_run();        /* THUG_REPLAY: captured frames, no game */
     thug_keyboard_controls_guest_mapped(g_xbox_mem_offset);   /* Escape: START or B */
 
     /* D3D's GPU-progress fence. XDK D3D (5659) keeps its device pointer at
@@ -451,14 +455,9 @@ int main(int argc, char **argv)
     /* The log goes to a file unless the caller redirected stderr. */
     thug_launch_log_setup();
 
-#if !defined(_WIN32)
-    /* Mesa's own worker thread (see nv2a_pb_gl_init), asked for before
-     * anything can load the driver: the first-launch progress window may,
-     * through SDL. NVIDIA's waits for SDL's choice of video driver
-     * (nv2a_pb_gl_driver_thread). */
-    if (!getenv("THUG_GL_NO_DRIVER_THREAD"))
-        setenv("mesa_glthread", "true", 0);
-#endif
+    /* Before anything can load the driver: the first-launch progress window
+     * may, through SDL. */
+    nv2a_pb_gl_driver_thread();
 
     /* The player's saved settings (F1 overlay), exported as the THUG_*
      * variables the rest of start-up reads; a variable already set wins. */

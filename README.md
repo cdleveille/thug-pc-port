@@ -56,9 +56,9 @@ overlay:
   640x480-era text, icons and logos enlarged with xBR, so their outlines are
   smooth curves rather than soft staircases), brightness, fullscreen, vsync,
   a frame rate limit, anisotropic filtering, and on Linux the display server
-  (Wayland, the default, or X11: about 10% faster with NVIDIA's driver,
-  whose threaded optimisations only work on X11; with fractional scaling it
-  can look softer, if the desktop scales X11 programs itself).
+  (Wayland, the default, or X11, in case Wayland gives trouble; both are
+  equally fast. With fractional scaling X11 can look softer, if the desktop
+  scales X11 programs itself).
 - **Audio:** volume, and muting while the window is in the background.
 - **Controller:** vibration strength.
 - **Game:** the original 60 Hz timing, an FPS counter.
@@ -90,7 +90,7 @@ The variables below override the saved settings for one run.
 | W A S D | Left stick (steering) |
 | Arrow keys | D-pad |
 | F11 or Alt+Enter | Toggle borderless fullscreen |
-| F10 | Capture a graphics glitch: the next two frames go to `~/.local/state/thug-pc-port/captures/` (Windows: `%LOCALAPPDATA%\thug-pc-port\captures\`) and the log, for a bug report |
+| F10 | Capture a graphics glitch: the next three frames go to `~/.local/state/thug-pc-port/captures/` (Windows: `%LOCALAPPDATA%\thug-pc-port\captures\`) and the log, for a bug report |
 | Shift+F10 | Record a glitch that comes and goes: every frame of the next two seconds to `captures/<time>-rec/` (about 1.4 GB at 1080p; the game slows while it writes) |
 | `THUG_FULLSCREEN=1` | Start fullscreen |
 | `THUG_X11=1` | Linux: run on X11 (XWayland on a Wayland desktop) instead of Wayland. `SDL_VIDEODRIVER` overrides it |

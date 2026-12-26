@@ -41,9 +41,8 @@ void thug_window_hints(void)
     {
         /* Wayland first (SDL2 itself tries X11 first), unless the player
          * chose X11 (THUG_X11, exported from the settings file before this
-         * runs): NVIDIA's threaded optimisations only work there
-         * (nv2a_pb_gl_driver_thread). Either falls back to the other, and
-         * SDL_VIDEODRIVER still overrides both. */
+         * runs). Either falls back to the other, and SDL_VIDEODRIVER still
+         * overrides both. */
         const char *x11 = getenv("THUG_X11");
         SDL_SetHint(SDL_HINT_VIDEODRIVER,
                     x11 && atoi(x11) != 0 ? "x11,wayland" : "wayland,x11");

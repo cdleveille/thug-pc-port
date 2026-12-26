@@ -157,6 +157,7 @@ Facts about the binary and the decisions made around it. Keep this current.
     a frame of the executor's time, and copying each batch into the queue cost
     about as much as it saved; the end-of-walk drain needed for safety (the
     title may reuse memory once a segment is acknowledged) took the rest.
+    (Both reasons went with the CPU's vertex work: 2026-12-26 below.)
   - Vertex-program operands as pointers instead of copies: slower (58-65
     against 53-55 ns per vertex in a micro-benchmark of THUG-like programs);
     the copies are cheap in L1, and transposing every input read costs more.
@@ -165,7 +166,7 @@ Facts about the binary and the decisions made around it. Keep this current.
   What is left is mostly vertex work on the CPU: about half of every walk is
   transform (vertex programs and fixed function), then assembly and clipping.
   The next large step is the one Black's SDK takes: vertex programs (and the
-  fixed-function transform) as GPU shaders (`docs/WINDOWS.md`, "Still open").
+  fixed-function transform) as GPU shaders (done, 2026-12-26 below).
 - **2026-11-12: What Black's recompiler does differently** (TGP482's
   XboxXBE-Recomp SDK, MIT, which Black, the Splinter Cell, 007 and Red Dead
   Revolver ports use). It implements the XDK's Direct3D 8 at the API level
@@ -201,7 +202,8 @@ Facts about the binary and the decisions made around it. Keep this current.
   batches, 1080p, 4x MSAA, uncapped, two alternating rounds, visible
   window): the back end costs 2.0-2.4 us a batch on Wayland, 1.7-1.9 under
   XWayland without the driver thread and 1.2-1.4 with it; frames 5.9-6.5 ms
-  on Wayland, 5.3-6.1 under XWayland with the thread (7-12% more fps). The
+  on Wayland, 5.3-6.1 under XWayland with the thread (7-12% more fps; no
+  difference any more since the renderer has its own thread, 2026-12-26). The
   back end is about a fifth of the executor's walk in that view and up to a
   third in the heaviest, so the driver thread is worth 10-15% at most; the
   rest of the frame is the executor's software vertex work.
@@ -267,6 +269,165 @@ Facts about the binary and the decisions made around it. Keep this current.
   - Jobs are capped by the container's memory, about 700 MB each: the
     largest lifted chunk peaks at about 320 MB in clang, and Docker
     Desktop's VM has 8 GB by default.
+- **2026-12-26: The vertex stage runs on the GPU.** The owner's report: the
+  frame rate falls when the camera turns towards the middle of New Jersey.
+  Such a frame was CPU-bound on one thread, the executor's, which the game
+  waits for: 16.6 ms of walk against 6.2 ms of GPU at 1080p (i9-10900K,
+  RTX 4080). The game submits the town whether or not a wall hides it (about
+  1,800 draws), and every vertex went through the interpreter. At the level's
+  edge the two were about even, 4 ms each; at 4K the GPU was the slower one
+  everywhere (next entry).
+  - The executor now offers a batch to the renderer as the title stored it
+    (`Nv2aBackend.draw_raw`): the title's vertices and indices, and a key that
+    names the vertex program or the fixed-function setup. The renderer copies
+    the vertices to its ring and runs GLSL generated from the key
+    (`nv2a_vs_glsl.c`). Serials say what has changed since the last batch.
+  - The CPU path stays for what is never offered (screen-space batches,
+    separate vertex streams) and for what the renderer declines: a shader not
+    compiled yet, a probe that looks at transformed vertices, and quads the
+    title transformed itself (the HUD and the menus, 20 to 140 batches a frame).
+  - **The two paths agree to the last bit** in position, 1/w and colour.
+    They have to: a decal and its wall, or two passes over one surface, can go
+    different ways in the same frame. GLSL does not promise that. On this GPU
+    plain `1/b` is one unit in the last place off for 13% of all mantissas and
+    `a/b` for 30%, enough for a wall to cut into a distant sign on it. One
+    Newton step with `fma` (`GL_ARB_gpu_shader5`) makes both exact for all
+    8,388,608 mantissas. Compared by transform feedback over 1.31 million
+    vertices of New Jersey, only generated, normalised texture coordinates
+    differ (3-4% of the fixed-function vertices, in the last bits). Without
+    the extension the shaders still work, with ordinary division.
+  - **One rule for the near plane.** Clipping needs the depth the near plane
+    ends up at. D3D's own epilogue adds `c[59]`, so for programs that name it,
+    and for the fixed-function unit, that is `c[59].z`. THUG's skinning
+    programs never name it and keep a bone there: for those it is 0. The CPU
+    path used to clip them at the bone's value.
+  - Result, replaying eleven captured New Jersey frames (below): the walk is
+    3.2-4.6 times faster, 16.6 to 5.1 ms in the heaviest. Of 45.6 million
+    pixels, 11 differ from the old renderer's by more than 2 levels of 255.
+- **2026-12-26: A fragment shader for each pixel setup.** The one general
+  fragment shader interprets the register-combiner words for every pixel,
+  which was 13 of the 17 ms a heavy frame cost the GPU at 4K. Each setup now
+  gets straight-line code (`src/gpu/ps_glsl.c`): 17.2 to 3.3 ms in that view,
+  and 3.1-4.3 times less GPU time at 1080p. An opaque setup's shader neither
+  discards nor writes coverage, so the GPU can reject hidden pixels before
+  shading them.
+  - Shaders are made as they are met, from a queue, the most wanted first: at
+    the end of a frame as many as fit in the frame cap's idle time (4 ms
+    without a cap). When not even one fits, one is linked on the GL thread next
+    to the following frame, so its time overlaps the executor's and the cap's
+    sleep. Until a vertex stage is ready the CPU transforms its batches, and
+    until a pixel setup's shader is, the general one draws them: the same
+    picture either way.
+  - Vertex and pixel stages are linked apart and joined in pipeline objects
+    (`GL_ARB_separate_shader_objects`). The heaviest view has 136 combinations
+    of 39 vertex stages and 74 pixel setups, and NVIDIA compiles both halves of
+    a linked pair again even when it has seen each: 3.7 s for the pairs, 1.5 s
+    for the stages. Switching costs no more than with linked programs. A driver
+    without the extension, or `THUG_GL_SEPARATE=0`, gets linked pairs.
+  - What is left of the wait: a place never seen before has a few late frames,
+    once per machine and driver version. With the driver's cache off, under the
+    60 fps cap, 13-16 of the heaviest view's first 150 frames took over 18 ms
+    (134 of 171 with linked pairs), and 3 of the first 56 at the level's edge
+    (11 of 84). With the cache warm everything is there within half a second.
+  - Shader keys hold the title's vertex programs, so a list of them to compile
+    ahead of time would be game content: do not ship one.
+  - **What NVIDIA's driver does** (620.85.02, Linux; measured, and why the
+    queue looks as it does). `GL_KHR_parallel_shader_compile` does not compile
+    in the background: `GL_COMPLETION_STATUS` turns true within 15 ms and the
+    work happens in the first `GL_LINK_STATUS` query, on the calling thread. A
+    second context on another thread does not help: a compile holds a lock
+    that stops every GL call in the process. Another process does not either:
+    a running one does not see cache entries written after it started. Loading
+    a program binary costs about 8 ms, against 0.3 ms for the same program from
+    the driver's own disk cache. Cost with that cache empty: 15 ms for a vertex
+    stage of the title's, 9 ms for a pixel setup's, 22 ms for a linked pair of
+    them; 210-360 ms for the general fragment shader, by itself once at the
+    start, but linked anew with every vertex stage (so linked pairs of the
+    title's stages have no stand-in). A geometry shader adds 5-10 ms and 10
+    more at its first draw (which is why there is none).
+  - Also NVIDIA: a shader's final alpha test (`!=`) is evaluated at reduced
+    precision, so an alpha within about 1e-4 of the reference can count as
+    equal. Far below one step of an 8-bit alpha; `tests/ps_glsl_test.c` leaves
+    such pixels out.
+  - Mesa (llvmpipe 26.3.3) draws the same pictures; it converts normalised
+    byte attributes one unit in the last place off, NVIDIA exactly.
+- **2026-12-26: The GL calls have a thread of their own**
+  (`src/gpu/gl_thread.c`). With vertices and pixels on the GPU, a third of the
+  executor's time was the driver's. Now a GL call that only passes numbers goes
+  into a queue, a few nanoseconds, and the GL thread makes it. A call that
+  returns something or is handed memory waits its turn: once textures and
+  shaders are there, 1 to 2 waits a frame, one of them the flip. The heaviest
+  view's walk went from about 5.0 to 2.8 ms, on Wayland and on X11.
+  - It sits behind glad's function pointers, so the renderer's code is the
+    same with and without it (`THUG_GL_THREAD=0`). A GL function the renderer
+    starts to use has to be added to the list in `gl_thread.c`; the test
+    `gl-thread-list` fails when one is missing.
+  - The attempt of 2026-11-12 (above) had to copy transformed vertices into its
+    queue and wait at the end of every walk, because the title may reuse its
+    memory. Now the executor copies the title's vertices straight into the
+    mapped ring and nothing in the queue points into guest memory.
+  - The flip (present, overlay, new shaders) runs on the GL thread while the
+    executor waits for it. A frame is on its way to the screen before the next
+    begins, as before: no added latency. The frame cap's sleep is the
+    executor's own, so that the GL thread can make a shader meanwhile; the cap
+    now holds in headless runs too (it sat in the window's path).
+  - **NVIDIA's own driver thread** (threaded optimisations, X11 only) does as
+    well as ours, but only while no call makes the driver stop and wait.
+    `glMultiDrawElementsBaseVertex` does: an earlier version collected batches
+    with the same state into one such call, which then took 40% of the walk
+    under X11. One `glDrawElementsBaseVertex` a batch costs no more without
+    the driver's thread and far less with it, so batches are not collected.
+    Both threads together gain nothing over either, so the drivers' are asked
+    for only with `THUG_GL_THREAD=0`, and X11 is no longer the faster display
+    server (overlay and README say so).
+  - What is left is spread thin: about 1 us a batch over decoding, state,
+    texture checks and copying, with the GL thread busy for most of the same
+    time.
+- **2026-12-26: The game's whole-millisecond timers.** Runs of the new
+  renderer never got past the main menu: it drew over 1,000 frames a second,
+  and at that rate the title's script waits stand still. Ten places count
+  `(int)(FrameLength() * 1000)`, dropping the rest of each frame: 16 of 16.7 ms
+  at 60 fps, 6 of 6.9 at 144, 1 of 1.4 at 700, none above 1,000. So with an
+  unlocked frame rate menus and goal clocks always ran a little slow (5-10% at
+  144 fps), only never this visibly. `FrameLength()` (`sub_001741F0`) now gives
+  those ten callers numbers that add up to the console's 16 per 1/60 s. Checked
+  by summing what the script waits get in live runs: 0.960 of real time at 30,
+  60, 140 and 1,100 fps, where it was 0.99, 0.96, 0.90 and 0.18. The ten were
+  found from every call of `FrameLength()` in the lifted code and checked with
+  a build that logged every float-to-integer conversion that depends on it. One
+  more place truncates (`0x000F04FD`), but its result does not accumulate; it
+  is left alone.
+- **2026-12-26: What the game counts in frames.** Most of it uses
+  `FrameLength()`, but some things step once a frame, for 1/60 s, and ran 4
+  times too fast at 240 fps. Those found are fixed by the overrides of this
+  date (`docs/OVERRIDES.md`): script waits in game frames, the spin of 3D
+  screen elements, the skater camera's zoom and mode changes, the light on
+  characters and cars, and particles. They were looked for with a build that
+  counts calls, run at 60 and 240 fps (free skate in New Jersey, a story
+  level): of the functions that run a fixed number of times a frame, those
+  that step a stored value. So what neither run did (driving, menus, other
+  levels) may hide more. A script now runs its game frames at 60 a second, as
+  on the console, also where it polls the pad for a trick. Known and left:
+  light flares fade in and out by a part each frame (`+0x1C`, in the middle of
+  `sub_000C1A10`, 518 lines), so quicker at high frame rates.
+- **2026-12-26: Performance is measured on captured frames.**
+  `RECOMP_PB_CAPTURE=<dir>` writes a frame's pushbuffer, memory and GPU state
+  when `<dir>/go` appears; `THUG_REPLAY=<file>[,<file>...]` draws it without
+  the game and prints the walk's time and the GPU's (AGENTS.md). Runs of the
+  same capture agree within about 5%, where scripted runs of the game varied by
+  up to 10%, take seconds, and let two builds be compared pixel by pixel. A capture is game
+  content: never commit one. `THUG_GL_STATS`' GPU time is no longer the
+  measure: a timer query counts the time the GPU waits for the CPU, so in a
+  CPU-bound frame it reads as high as the frame. The replay keeps the GPU
+  busy first and does not have that error.
+- **2026-12-26: How other Xbox projects draw** (read for the work above).
+  xemu also generates GLSL from the title's vertex programs and combiners; it
+  mirrors guest memory in one buffer and tracks dirty pages, where this port
+  copies each batch's vertices. Unleashed Recompiled (Xbox 360) translates
+  shaders ahead of time, replaces the renderer, and compiles pipelines on
+  several threads with a precompiled list. doa3-re and Black's SDK replace
+  Direct3D 8 at the API. Dolphin's "ubershaders" are the idea behind the
+  stand-in here: a general shader draws until the special one is ready.
 - **2026-11-10: Bring-up uses the pushbuffer executor** (`RECOMP_PB_EXEC`).
   The game's own XDK D3D runs unmodified, and the executor consumes its NV2A
   command stream. See "Open questions" for the long-term renderer.
@@ -328,6 +489,11 @@ carried: `0001` is the former `patches/xboxrecomp/0001-posix-fixes.patch`,
 | vendor | `nv2a_pb_exec.c`: `RECOMP_EXEC_PROFILE` also prints walks (kicked segments) per frame. | Diagnostic: THUG kicks 15-36 segments a frame of 25-40 draws each |
 | vendor | `nv2a_pb_exec.c` (`batch_is_ffp`): in fixed-function mode an inline batch (`INLINE_ARRAY`, `SET_VERTEX4F`) is transformed like an array batch. Before, every inline batch went to the screen-space path, which reads positions as pixels. XDK D3D draws pre-transformed (XYZRHW) vertices through its passthrough program, so fixed mode always means object space. Test: `tests/nv2a_ffp_backend` (an inline triangle in world units, coloured and textured). | THUG's breaking glass (`DrawVerticesUP`, fixed function) stuck to the screen as white triangles that drifted up as the shards fell: world positions drawn as pixels, texture q 0. In menus and free skate every other inline batch (about 380,000, and the one immediate batch a frame) runs a vertex program, so nothing else changes |
 | vendor | `src/kernel/CMakeLists.txt`: POSIX no longer links OpenSSL. Nothing called it: `kernel_crypto.c` has its own SHA-1, RC4 and HMAC-SHA1 on every host. New test: `tests/kernel_crypto` (FIPS 180-1, RFC 2202 and RC4 vectors, HMAC data split across both buffers). | A self-contained THUG executable: `libcrypto` (with zlib, brotli and zstd) was its largest dependency, for no calls |
+| vendor | New `nv2a_vs_glsl.c/.h`, and `nv2a_backend.h`, `nv2a_pb_exec.c`, `nv2a_vsh_interp.c/.h`: a back end may transform vertices itself. The optional `Nv2aBackend.draw_raw` is offered each vertex-program and fixed-function batch before the CPU transforms it, as an `Nv2aRawBatch`: the title's vertex array and indices, the pixel state `draw` gets, a key for the vertex stage and its uniforms, with a serial for each part. `nv2a_vs_glsl` writes GLSL 3.30 for a key: the program's operations as the interpreter does them, or the fixed-function unit (matrices, lights, texgen, texture matrices, fog). A 0 from `draw_raw` sends the batch down the old path, and so does `RECOMP_PB_RAW=0`. Fixed-function batches wholly outside the clip rectangle or behind the eye are dropped before they are offered. New tests: `tests/nv2a_vs_glsl` (random fixed-function states and vertex programs through the real executor, the generated shader against `draw`'s vertices, to the last bit; needs an OpenGL 3.3 context, otherwise skipped) and `nv2a-raw-batch` in `tests/nv2a_ffp_backend` (what is offered, what is not, the serials). | Half of every walk was CPU vertex work: 16.6 ms of a frame looking at New Jersey's middle |
+| vendor | `nv2a_pb_exec.c` (`near_plane_z`): a vertex program that never names `c[59]` is clipped at depth 0; the fixed-function unit and programs that name it still at `c[59].z`. Test: `tests/nv2a_vs_glsl`. | `c[59]` is the viewport offset of D3D's own epilogue. THUG's skinning programs do without it and keep a bone there, so their near plane sat at a bone's value |
+| vendor | `nv2a_pb_scan.c`, `nv2a_pb_exec.c`, `nv2a_vsh_interp.c`: the bulk packets (transform constants, inline vertices, indices, vertex-array registers) go to the executor whole (`nv2a_pb_exec_run`) instead of a word at a time, the survey's per-word count is one 64-bit counter (a 32-bit one wraps in minutes at 20 million words a second), and setting a constant to the value it has does not count as a change. `RECOMP_PB_CONST_FAST=0` sends every word through the dispatcher, as before. Tests: `tests/nv2a_pb_walk`, `tests/nv2a_pb_constants`. | 0.6 ms of a 3.6 ms walk in the heaviest view of New Jersey, once the vertices were gone |
+| vendor | `nv2a_pb_exec.c` (`draw_inline_array`): a vertex sent in the pushbuffer is as long as its formats say (`attr_elem_bytes`); a pair of shorts was counted as 8 bytes. Such batches (`INLINE_ARRAY`, `SET_VERTEX4F`) are offered to `draw_raw` as well. Test: `nv2a-raw-batch` in `tests/nv2a_ffp_backend` (a quad of 12-byte vertices). | THUG's particles are single quads: two colours and a corner number as `SHORT2`, placed by two constants of their own. Read as three vertices of 16 bytes they never drew, after costing 1.6 ms of transforms in a view of San Diego's fountain, whose water was missing. That view now has its water and takes 2.5 ms of walk instead of 3.6 |
+| vendor | New `nv2a_pb_capture.c/.h`, with hooks in `nv2a_pb_scan.c`, `nv2a_pb_exec.c` and `xbox_memory_layout.c` (`xbox_Nv2aAckStop`, `xbox_ContiguousSetHighWater`): frame capture (`RECOMP_PB_CAPTURE`) and replay. New test: `tests/nv2a_pb_capture`. | Scripted runs of the game vary by up to 10% and take a minute each |
 
 Not fixed, noted: `win32_compat.c` `VirtualAlloc` maps a `PAGE_NOACCESS`
 reserve as read-write, because `PROT_NONE` is 0 and
@@ -350,7 +516,10 @@ hide stray accesses.
 | XPP USB host-controller init | `sub_002007DC` (to `0x002008E8`) | Reached only through a pointer. The linear sweep misaligned on the data table before it and split off its tail as `sub_0020081B`. Seeded in `config/seed_functions.json`, which fixed it: the pad enumerates and is polled. |
 | USB host-controller model | `xbox_OhciInit()` in `src/main.c` | Nothing in the runtime calls it. Without the call, `RECOMP_USB=1` does nothing. |
 | XPP USB ISR `cli`/`sti` | `0x002069BF` / `0x002069D0` | Lifted as no-ops; `RECOMP_DISPATCH_GATE=1` stands in for them |
-| Frame timing (Neversoft `Tmr`) | vblank ISR `sub_00173E90` (counter `0x35F0C8`), swap callback `sub_00173ED0` (ring of 4 swap deltas at `0x35F040`), frame-length update `sub_00173F80`, `FrameLength()` `sub_001741F0` | Game time is vblanks per swap: `[0x35F030]` = mean of the last four deltas, each clamped to 1..4. `FrameLength()` = slomo `[0x2408AC]` / refresh `[0x2408B0]` × `[0x35F030]`. A frame shorter than a vblank counts as a whole one, so above 60 fps the game runs fast. `sub_00173F80` is overridden to use host time (`docs/OVERRIDES.md`). |
+| Frame timing (Neversoft `Tmr`) | vblank ISR `sub_00173E90` (counter `0x35F0C8`), swap callback `sub_00173ED0` (ring of 4 swap deltas at `0x35F040`), frame-length update `sub_00173F80`, `FrameLength()` `sub_001741F0` | Game time is vblanks per swap: `[0x35F030]` = mean of the last four deltas, each clamped to 1..4. `FrameLength()` = slomo `[0x2408AC]` / refresh `[0x2408B0]` × `[0x35F030]`. A frame shorter than a vblank counts as a whole one, so above 60 fps the game runs fast. `sub_00173F80` is overridden to use host time, and `sub_001741F0` for the callers that count whole milliseconds (`docs/OVERRIDES.md`; decision of 2026-12-26). |
+| Script object (`CScript`) | update `sub_0001E9A0`, its wait `sub_0001D360`, the `wait` command `sub_001150D0` | `+0x90` game frames left, `+0x94` start of a wait in ms (the port also keeps the frame of the last update there), `+0x98` ms left, `+0x9C` type: 0 running, 1 game frames, 2 ms, 3 blocked, 4-9 until the object at `+0xA0` says so, 10 one script per frame. `wait N seconds` and `wait N frames` are ms; `gameframes` counts. |
+| 3D screen element (`CElement3d`) | update `sub_000C68A0`, rotation `sub_000C5830` | `+0x3BC` angles, `+0x3C8` angular velocities (radians a frame of 1/60 s), `+0x428` order of the axes. The arrows and stars over goal people have `AngVelY` 0.16, 9.6 rad/s. |
+| Skater camera | update `sub_000492A0`, distance and height `sub_00048B30` | `+0xB0` distance, `+0xBC` height (each followed by seconds left and step a frame of a mode change), `+0xF4` zoom, `+0xF8` its target, `+0xFC` part closed a frame; `+0x100` big air, `+0x104` and `+0x108` the zooms of states 4 and 3 |
 | Device setup | `sub_000BE470` | Builds the present parameters from the video flags (`sub_001758FE`): 640×480, `X8R8G8B8`, 2× horizontal supersampling (`0x1021`), `D24S8`; widescreen adds `D3DPRESENTFLAG_WIDESCREEN`, 720p switches to 1280×720 |
 | D3D `CreateDevice` | `sub_00191A10` → `sub_00196C50`; display-mode search `sub_00197364` | Mode table at `0x0019A7F0` (rows of flags, width/height, encoder word) |
 | Widescreen | dashboard flag `XC_VIDEO_FLAGS_WIDESCREEN` | THUG supports it natively: Hor+ field of view and a 16:9 HUD, rendered anamorphic into the same 640×480 surfaces. On for any `aspect_ratio` wider than 4:3. The 2D menus and HUD are not compensated for the anamorphic stretch (a dialog box is 1.33× wider at 16:9 than at 4:3, as on the console). |

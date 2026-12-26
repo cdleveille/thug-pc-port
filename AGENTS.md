@@ -63,6 +63,10 @@ shows something, the game's own code put it there.
 | `src/host/controls.c` | The keyboard's menu bindings (Enter/Space A, Backspace/Tab B, WASD left stick, arrows D-pad; Esc START while skating and B in the menus, from the game's current level and `GameIsPaused`), through the toolkit's keyboard layer and its binding layers |
 | `src/host/window_icon.c` | The window icon (`thug.png`, embedded at build time by `scripts/embed_icon.py`) and the app ID `thug-pc-port` |
 | `src/tools/thug_extract.c` | `build/bin/thug-extract`: the same check and unpack as a command, for `scripts/build.sh` (lifting needs `default.xbe` before the game can be built) |
+| `src/host/replay.c` | `THUG_REPLAY`: draws captured frames instead of booting, and times them (Workflow, "Measuring") |
+| `src/gpu/gl_programs.c` | The renderer's GL programs: the GLSL around the title's vertex stage (the toolkit's `nv2a_vs_glsl.c`), the uniform blocks, and the queue that compiles new shaders between frames. Tested by `tests/gl_programs_test.c` |
+| `src/gpu/ps_glsl.c` | A fragment shader for each register-combiner setup; no GL, tested by `tests/ps_glsl_test.c` |
+| `src/gpu/gl_thread.c` | The renderer's GL calls on a thread of their own, behind glad's function pointers. A GL function new to the renderer goes on its list (`ctest` checks) |
 | `src/gpu/xbr.c` | xBR, the edge-directed magnifier behind the overlay's "Smooth text and icons" (the renderer's `up_request`); no GL, tested by `tests/xbr_test.c` |
 | `tests/` | The port's own tests: `ctest --test-dir build` |
 | `src/recomp_manual.c` | Manual overrides, ICALL failure logging |
@@ -140,9 +144,12 @@ dumps only while that file exists: with `THUG_GL_DUMP_EVERY=1`, a run of
 consecutive full-resolution frames from mid-game (touch the file, remove it
 a second or two later), which is how to see a flicker that needs motion.
 `THUG_GL_STATS=1` prints fps,
-draws, triangles, GPU time per frame (a timer query: the one fair measure of
-GPU cost, since fps is usually the executor's), texture traffic, MSAA
-resolves and alpha-to-coverage draws, and dropped triangles every 120 flips.
+draws, triangles, GPU time per frame (a timer query, which also counts the
+time the GPU waits for the CPU: for the GPU's own cost use a replay, below),
+texture traffic, MSAA resolves and alpha-to-coverage draws, dropped triangles,
+the draws whose vertices the GPU transformed, with the shaders ready, waiting
+and failed, and the GL thread's time and how often it was waited for, every 120
+flips.
 `THUG_GL_DEBUG=1` prints the driver's errors and warnings (KHR_debug,
 synchronous; slow).
 `RECOMP_GL_PROBE=x,y[,n,minverts,minflip]` lists every draw that covers one
@@ -164,11 +171,36 @@ every frame, so its time is the frame time. **Profiling on Windows:**
 thread's stack and writes CPU time and hotspots per thread;
 `python3 scripts/prof_report.py <file> build/bin/thug.exe [--thread <tid>]
 [--lines <function>]` names them (from a CLANG64 shell, for `llvm-nm`). On
-Linux, `perf record -g -p <pid>`. Compare builds in alternating runs of the
-same scripted route: run-to-run noise is up to 10%.
-`THUG_GL_NO_INDEXED=1` sends the renderer plain triangle lists instead of
-indexed batches (A/B).
-**A glitch the player saw:** F10 in game captures the next two frames: every
+Linux, `perf record -g -p <pid>`.
+**Measuring: capture a frame, replay it.** Run the game with
+`RECOMP_PB_CAPTURE=<dir>` and create `<dir>/go`: the next frame goes to
+`<dir>/frame_<flip>.pbc` (game content: never commit one). Then
+`RECOMP_HEADLESS=1 THUG_FPS_LIMIT=0 THUG_REPLAY=<file>[,<file>...] build/bin/thug`
+draws each for `THUG_REPLAY_SECONDS` (default 3) with no game behind it and
+prints the walk's time per frame (the game waits for it, so it is most of the
+frame time when the CPU is the limit), the GPU's own time, and a `cold:` line,
+how the first passes went while shaders were made. `THUG_REPLAY_DUMP=<dir>`
+writes each as PPM, to compare two builds pixel by pixel; add
+`THUG_GL_SYNC_PROGRAMS=1` there, which makes every program at once instead of
+between frames, so that no batch happens to go the other way. A live
+comparison needs alternating runs of the same scripted route: run-to-run noise
+is up to 10%.
+**The renderer's fast paths, and switches to A/B them.** The GPU runs the
+title's vertex programs and the fixed-function unit (`RECOMP_PB_RAW=0` or
+`THUG_GL_RAW=0`: all on the CPU, as before 2026-12-26), and each combiner
+setup has its own fragment shader (`THUG_GL_SPECIALIZE=0`: the general one
+only). Vertex and fragment stages are linked apart (`THUG_GL_SEPARATE=0`: every
+pair a program, as with a driver that has no separate stages; with
+`THUG_GL_SPECIALIZE=0` too, vertices go to the CPU). GL calls are queued for a thread of their own (`THUG_GL_THREAD=0`: made
+at once; with it, a profile of the executor shows only the queueing, and in gdb
+the driver is on the thread `thug-gl`). `THUG_GL_NO_INDEXED=1` sends the
+renderer plain triangle lists instead of indexed batches, for what the CPU
+transforms. All of them must draw the same picture. The switches that look at transformed vertices or the combiners
+(`RECOMP_GL_PROBE`, `RECOMP_GL_PROBE_TEX`, `RECOMP_TRACE_TEX0`,
+`RECOMP_FFP_TRACE`, ...) and F10's draw records take the CPU path by
+themselves.
+**A glitch the player saw:** F10 in game captures the next three frames: the
+first as the game draws it (render targets only), then two with every
 draw as a `[CAPTURE]` line (target; each stage's texture, swizzled, linear or
 DXT, and whether it is a render target; the stage modes) followed by the
 probe's full record, in the log, and every render target as PPM under
@@ -225,8 +257,13 @@ test that depends on one should set its `THUG_*` variable explicitly. The
 defaults (`src/ui/settings.c`) are 1080 lines (`THUG_RES_SCALE=2.25`), 4x
 MSAA, smooth text and icons and a 60 fps cap, headless too: a benchmark sets `THUG_FPS_LIMIT=0`, and
 a diagnosis run that wants small dumps sets `THUG_RES_SCALE=1`. A test that
-must not touch the player's files points `XDG_CONFIG_HOME` and
-`XDG_STATE_HOME` at scratch folders. A headless run that needs menu input:
+must not touch the player's files points `XDG_CONFIG_HOME`,
+`XDG_STATE_HOME`, `XDG_DATA_HOME` and `RECOMP_SAVE_DIR` at scratch folders:
+without the last two it runs on the player's saves
+(`~/.local/share/xboxrecomp`). Test binaries also fill the player's NVIDIA
+shader cache, about 10 MB for each new build: `__GL_SHADER_DISK_CACHE_PATH`
+points at another folder, and a fresh one there is how to see a first launch.
+A headless run that needs menu input:
 `RECOMP_PAD_LIVE=<file>`, with one button per appended line. The toolkit's own guides are authoritative:
 `vendor/xboxrecomp/docs/INDEX.md`, especially its "By Symptom" table,
 `docs/pipeline/06-debugging.md` and

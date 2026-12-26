@@ -156,6 +156,9 @@ add_executable(thug
     src/main.c
     src/recomp_manual.c
     src/gpu/nv2a_pb_gl.c
+    src/gpu/gl_programs.c
+    src/gpu/gl_thread.c
+    src/gpu/ps_glsl.c
     src/gpu/xbr.c
     src/host/controls.c
     src/host/game_data.c
@@ -163,6 +166,7 @@ add_executable(thug
     src/host/host_window.c
     src/host/launch.c
     src/host/prof_sampler.c
+    src/host/replay.c
     src/host/restart.c
     src/host/window_icon.c
     src/ui/settings.c
@@ -294,3 +298,41 @@ if(NOT MSVC)
     target_link_libraries(thug-xbr-test PRIVATE m)
 endif()
 add_test(NAME xbr COMMAND thug-xbr-test)
+
+# The pixel stage's shaders (src/gpu/gl_programs.c, ps_glsl.c) against each
+# other and the toolkit's combiner on the CPU. Skipped without an OpenGL 3.3
+# context.
+add_executable(thug-ps-glsl-test tests/ps_glsl_test.c)
+add_test(NAME ps-glsl COMMAND thug-ps-glsl-test)
+# And the queue that makes the programs, of separate stages and of linked pairs.
+add_executable(thug-gl-programs-test tests/gl_programs_test.c)
+add_test(NAME gl-programs COMMAND thug-gl-programs-test)
+add_test(NAME gl-programs-linked COMMAND thug-gl-programs-test)
+set_tests_properties(gl-programs-linked PROPERTIES ENVIRONMENT "THUG_GL_SEPARATE=0")
+foreach(t thug-ps-glsl-test thug-gl-programs-test)
+    target_sources(${t} PRIVATE
+        src/gpu/gl_programs.c
+        src/gpu/gl_thread.c
+        src/gpu/ps_glsl.c
+        ${XBOXRECOMP_DIR}/src/kernel/nv2a_combiner.c
+        ${XBOXRECOMP_DIR}/src/kernel/nv2a_vs_glsl.c)
+    target_include_directories(${t} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu ${XBOXRECOMP_DIR}/src/kernel)
+    # Threads: MinGW's clock_gettime is winpthreads'.
+    target_link_libraries(${t} PRIVATE SDL2::SDL2 thug_glad Threads::Threads)
+    if(NOT MSVC)
+        target_link_libraries(${t} PRIVATE m)
+    endif()
+endforeach()
+set_tests_properties(ps-glsl gl-programs gl-programs-linked PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+# The GL thread (src/gpu/gl_thread.c): that its queue hands every call over in
+# order, and that no GL function the renderer uses is missing from it.
+add_executable(thug-gl-thread-test tests/gl_thread_test.c)
+target_include_directories(thug-gl-thread-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu)
+target_link_libraries(thug-gl-thread-test PRIVATE SDL2::SDL2 thug_glad Threads::Threads)
+add_test(NAME gl-thread COMMAND thug-gl-thread-test)
+set_tests_properties(gl-thread PROPERTIES TIMEOUT 120)
+add_test(NAME gl-thread-list
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/gl_thread_list.py")

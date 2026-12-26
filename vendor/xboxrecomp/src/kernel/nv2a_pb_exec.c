@@ -25,11 +25,16 @@
  * <prefix>NNN.bmp, so the result can be looked at without a display.
  */
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__SSE2__) || defined(_M_X64)
+#define NV_SSE2 1
+#include <emmintrin.h>
+#endif
 /* MinGW's isfinite, isinf and signbit are inline calls into __fpclassify and
  * its kin, with branches; the compiler's builtins are a couple of
  * instructions and give the same answers. These run per vertex. */
@@ -72,6 +77,7 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
 extern void xbox_FramebufferWindowSetAA(uint32_t sy);
 extern uint32_t xbox_Nv2aFenceWordVa(void);
+extern uint32_t xbox_ContiguousAllocatedBytes(void);
 extern int nv2a_pb_dma_walk(void);   /* nv2a_pb_scan.c: RECOMP_PB_WALK=dma */
 extern void xbox_FramebufferWindowStart(void);
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
@@ -237,8 +243,6 @@ static void dma_object_note(const char *what, uint32_t handle, uint32_t base,
 
 static uint32_t dma_resolve(uint32_t offset)
 {
-    extern uint32_t xbox_ContiguousAllocatedBytes(void);
-
     /* Did this runtime hand the offset out as contiguous memory? Then the
      * bytes live in the window, and that is not a guess: the arena is a bump
      * allocator from XBOX_CONTIG_BASE, so everything below its high-water
@@ -2492,8 +2496,19 @@ static int s_drawn_dumps;
 static void dump_surface_bmp(void);
 
 /* A fixed-function batch without texture coordinates is drawn untextured, as
- * the screen-space path does, whatever stale texture the stage still holds. */
+ * the screen-space path does, whatever stale texture the stage still holds.
+ * Coordinates generated for stage 0 count as coordinates, and so does an array
+ * the title has set to no components but left its address: every vertex then
+ * reads (0, 0, 0, 1), and the texel there colours the batch (a car's dark
+ * window pillar in Tony Hawk's Underground is drawn this way). */
 static int s_xf_no_tex;
+
+static int ffp_untextured(void)
+{
+    const VertexAttr *tc = texcoord_attr();
+
+    return !(tc->offset && tc->stride) && !(ffp_texcoords_active() && ffp_texgen_on(0));
+}
 
 /* Triangles bound for a back end: collected for the whole batch, handed over
  * in one draw() call by backend_flush(). Whatever feeds them -- the program
@@ -2633,16 +2648,53 @@ static void backend_index_last3(void)
     s_bidx[s_bidx_count++] = s_bcount - 1;
 }
 
+/* The pixel side of a batch, for either way of handing one over. */
+static void batch_pixel_state(int textured, Nv2aSurface *surf, Nv2aRenderState *rs,
+                              Nv2aTexture tex[4], Nv2aBatch *batch)
+{
+    int i;
+
+    memset(surf, 0, sizeof *surf);
+    memset(rs, 0, sizeof *rs);
+    memset(tex, 0, 4 * sizeof *tex);
+    memset(batch, 0, sizeof *batch);
+    current_surface(surf);
+    current_render_state(rs);
+    batch->state = rs;
+    /* Stage 0 first in both shapes, so a back end that only samples stage 0
+     * reads the texture it always did. */
+    for (i = 0; textured && i < 4; i++) {
+        const Texture *t = &s_gpu.texs[i];
+        if (!t->valid)
+            continue;
+        tex[i].offset  = t->offset;
+        tex[i].width   = t->width;
+        tex[i].height  = t->height;
+        tex[i].pitch   = t->pitch;
+        tex[i].color   = t->color;
+        tex[i].addr_u  = t->addr_u;
+        tex[i].addr_v  = t->addr_v;
+        tex[i].levels  = t->pitch ? 1 : t->levels;
+        tex[i].filter  = t->filter;
+        tex[i].palette = t->palette;
+        batch->textures[i] = &tex[i];
+    }
+    batch->texture = batch->textures[0];
+    /* The combiners, unless the title never sent any: then the pixel stage is
+     * the back end's own modulate, as the CPU path falls back. */
+    batch->combiner = s_gpu.rc_seen ? &s_gpu.rc : NULL;
+    batch->fog_color = s_gpu.fog_color;
+    batch->clip_plane_mode = s_gpu.clip_plane_mode;
+}
+
 /* `textured`: the batch carried texture coordinates, so the bound texture is
  * part of it. */
 static void backend_flush(int textured)
 {
     Nv2aSurface surf;
     Nv2aRenderState rs;
-    Nv2aTexture tex;
-    Nv2aTexture stages[4];
+    Nv2aTexture tex[4];
     Nv2aBatch batch;
-    int i;
 
     if (!s_bcount || (backend_indexed() && !s_bidx_count)) {
         s_bcount = 0;
@@ -2733,56 +2785,9 @@ static void backend_flush(int textured)
             }
         }
     }
-    memset(&surf, 0, sizeof surf);
-    memset(&rs, 0, sizeof rs);
-    memset(&tex, 0, sizeof tex);
-    memset(stages, 0, sizeof stages);
-    memset(&batch, 0, sizeof batch);
-    current_surface(&surf);
-    current_render_state(&rs);
+    batch_pixel_state(textured, &surf, &rs, tex, &batch);
     batch.vertices = s_bverts;
     batch.count = s_bcount;
-    batch.texture = NULL;
-    batch.state = &rs;
-    if (textured && s_gpu.texs[0].valid) {
-        tex.offset = s_gpu.texs[0].offset;
-        tex.width  = s_gpu.texs[0].width;
-        tex.height = s_gpu.texs[0].height;
-        tex.pitch  = s_gpu.texs[0].pitch;
-        tex.color  = s_gpu.texs[0].color;
-        tex.addr_u = s_gpu.texs[0].addr_u;
-        tex.addr_v = s_gpu.texs[0].addr_v;
-        tex.levels = s_gpu.texs[0].pitch ? 1 : s_gpu.texs[0].levels;
-        tex.filter = s_gpu.texs[0].filter;
-        tex.palette = s_gpu.texs[0].palette;
-        batch.texture = &tex;
-    }
-    /* Stage 0 first in both shapes, so a back end that only samples stage 0
-     * reads the texture it always did. */
-    batch.textures[0] = batch.texture;
-    if (textured) {
-        for (i = 1; i < 4; i++) {
-            if (!s_gpu.texs[i].valid)
-                continue;
-            stages[i] = tex;
-            stages[i].offset = s_gpu.texs[i].offset;
-            stages[i].width  = s_gpu.texs[i].width;
-            stages[i].height = s_gpu.texs[i].height;
-            stages[i].pitch  = s_gpu.texs[i].pitch;
-            stages[i].color  = s_gpu.texs[i].color;
-            stages[i].addr_u = s_gpu.texs[i].addr_u;
-            stages[i].addr_v = s_gpu.texs[i].addr_v;
-            stages[i].levels = s_gpu.texs[i].pitch ? 1 : s_gpu.texs[i].levels;
-            stages[i].filter = s_gpu.texs[i].filter;
-            stages[i].palette = s_gpu.texs[i].palette;
-            batch.textures[i] = &stages[i];
-        }
-    }
-    /* The combiners, unless the title never sent any: then the pixel stage is
-     * the back end's own modulate, as the CPU path falls back. */
-    batch.combiner = s_gpu.rc_seen ? &s_gpu.rc : NULL;
-    batch.fog_color = s_gpu.fog_color;
-    batch.clip_plane_mode = s_gpu.clip_plane_mode;
     if (backend_indexed()) {
         batch.indices = s_bidx;
         batch.index_count = s_bidx_count;
@@ -4073,13 +4078,42 @@ static void xf_post(Nv2aVshOutput *out)
     out->pos[1] *= s_gpu.aa_sy;
 }
 
+/* The near plane's screen-space z: the viewport's z offset, in c[59], where
+ * the fixed-function unit and D3D's vertex-program epilogue both read it. A
+ * program that never names c[59] has its viewport somewhere else and may keep
+ * anything there (Tony Hawk's Underground's skinning programs, a bone), so its
+ * plane is at 0, D3D's usual one. */
+static float near_plane_z(void)
+{
+    static uint32_t serial;
+    static int known, reads;
+
+    if (!batch_uses_program())
+        return nv2a_vsh_constant(59)[2];
+    if (!known || serial != nv2a_vsh_program_serial()) {
+        const uint32_t (*code)[4] = nv2a_vsh_program_memory();
+        uint32_t at;
+
+        known = 1;
+        serial = nv2a_vsh_program_serial();
+        reads = 0;
+        for (at = nv2a_vsh_start_slot(); at < NV2A_VSH_SLOTS; at++) {
+            if (((code[at][1] >> 13) & 0xFFu) == 59 && !(code[at][3] & 2u))
+                reads = 1;
+            if (code[at][3] & 1u)
+                break;                         /* FINAL */
+        }
+    }
+    return reads ? nv2a_vsh_constant(59)[2] : 0.0f;
+}
+
 static void xf_set_viewport(void)
 {
     const float *of = nv2a_vsh_constant(59);
 
     s_xf_o[0] = of[0] * s_gpu.aa_sx;
     s_xf_o[1] = of[1] * s_gpu.aa_sy;
-    s_xf_o[2] = of[2];
+    s_xf_o[2] = near_plane_z();
 }
 
 /* Post-transform vertex cache, as the hardware has one: within a batch every
@@ -4196,12 +4230,7 @@ static void raster_batch_program(void)
                 return;                                /* no program loaded */
     }
     xf_set_viewport();
-    {
-        const VertexAttr *tc = texcoord_attr();
-        /* Coordinates generated for stage 0 count as coordinates. */
-        s_xf_no_tex = !batch_uses_program() && !(tc->offset && tc->stride)
-                      && !(ffp_texcoords_active() && ffp_texgen_on(0));
-    }
+    s_xf_no_tex = !batch_uses_program() && ffp_untextured();
     if (batch_uses_program()) {
         s_gpu.batches_program++;
         s_gpu.verts_program += n;
@@ -4367,6 +4396,619 @@ static void raster_batch_program(void)
     }
 }
 
+/* ---- Batches the back end transforms itself (Nv2aBackend.draw_raw) --------
+ *
+ * Transforming, assembling and converting every vertex here was 90% of the
+ * executor's time in a busy scene, and a GPU does it for next to nothing. A
+ * back end with draw_raw gets the title's own vertex range, its indices, the
+ * vertex shader they need (nv2a_vs_glsl.h) and that shader's uniforms, and
+ * this path does the per-batch work only: find the index range, check it
+ * against guest memory, and note what changed since the last batch.
+ *
+ * What changed is known from the methods: each register belongs to a class
+ * (s_mclass) and a write that changes its value marks the class dirty. Most of
+ * a level's batches differ from the one before in the vertex offset alone. */
+enum {
+    MC_PIXEL   = 1,             /* surface, textures, state, combiners */
+    MC_XF      = 2,             /* the fixed-function unit, viewport, fog */
+    MC_FORMAT  = 4,             /* vertex array formats */
+    MC_CURRENT = 8              /* current attribute values may have changed */
+};
+static uint8_t s_mclass[0x2000 / 4];
+static uint32_t s_dirty = ~0u;                /* classes, since the last raw batch */
+
+static void mclass_range(uint32_t from, uint32_t to, uint8_t c)
+{
+    for (; from < to; from += 4)
+        s_mclass[from / 4] = c;
+}
+
+static void mclass_init(void)
+{
+    /* Whatever is not named below counts as pixel state: a change to a
+     * register this list forgot costs a rebuild, not a wrong picture. */
+    mclass_range(0x0000, 0x2000, MC_PIXEL);
+    mclass_range(0x0100, 0x0180, 0);          /* no-op, notifies, flips */
+    mclass_range(0x0200, 0x020C, MC_PIXEL | MC_XF);   /* clip rectangle, and the
+                                               * format with its AA factors */
+    mclass_range(0x0294, 0x0298, MC_XF);      /* LIGHT_CONTROL */
+    mclass_range(0x0298, 0x029C, MC_XF);      /* COLOR_MATERIAL */
+    mclass_range(0x029C, 0x02A0, MC_XF);      /* FOG_MODE */
+    mclass_range(0x02A4, 0x02A8, MC_XF);      /* FOG_ENABLE */
+    mclass_range(0x0314, 0x0318, MC_XF);      /* LIGHTING_ENABLE */
+    mclass_range(0x03A4, 0x03C0, MC_XF);      /* normalisation, material, light mask */
+    mclass_range(0x03C0, 0x0400, MC_XF);      /* texgen modes */
+    mclass_range(0x0420, 0x0430, MC_XF);      /* texture matrix enables */
+    mclass_range(0x0480, 0x07C0, MC_XF);      /* matrices */
+    mclass_range(0x0840, 0x0940, MC_XF);      /* texgen planes */
+    mclass_range(0x09C0, 0x09E0, MC_XF);      /* fog parameters and plane */
+    mclass_range(0x0A10, 0x0A60, MC_XF);      /* ambient, viewport offset, eye */
+    mclass_range(0x0AF0, 0x0B00, MC_XF);      /* viewport scale */
+    mclass_range(0x0B00, 0x0C00, 0);          /* program, constants: own serials */
+    mclass_range(0x1000, 0x1500, MC_XF);      /* lights */
+    mclass_range(0x1500, 0x1720, 0);          /* SET_VERTEX3F/4F, and */
+    mclass_range(0x1720, 0x1760, 0);          /* array offsets: read per batch */
+    mclass_range(0x1760, 0x17A0, MC_FORMAT);
+    mclass_range(0x17C8, 0x17D4, 0);          /* reports */
+    mclass_range(0x17FC, 0x1820, 0);          /* BEGIN_END, indices, inline data */
+    mclass_range(0x1880, 0x1B00, 0);          /* SET_VERTEX_DATA*:
+                                               * imm_vertex_method */
+    mclass_range(0x1B00, 0x1C00, 0);          /* textures: compared decoded,
+                                               * in tex_stage_method */
+    mclass_range(0x1D6C, 0x1D74, 0);          /* semaphore */
+    mclass_range(0x1D8C, 0x1DA0, 0);          /* clears */
+    mclass_range(0x1E94, 0x1EA8, 0);          /* program mode and loading */
+}
+
+static struct {
+    Nv2aRawBatch    b;
+    Nv2aSurface     surf;
+    Nv2aRenderState rs;
+    Nv2aTexture     tex[4];
+    Nv2aBatch       pixel;
+    Nv2aCombiner    rc;                     /* pixel.combiner, as it was */
+    int             textured;               /* what `pixel` was built with, */
+    uint32_t        allocated;              /* and the title's allocations then */
+    int             inline_kind;            /* s_gpu.inline_active the key is for */
+
+    Nv2aVsKey       key, handed;            /* as built, and as vs_serial means it */
+    Nv2aVsHead      head;
+    int             program;                /* what `key` was built for: -1 none yet */
+    int             ok;                     /* the vertex stage can be handed over */
+    uint16_t        inputs;                 /* attributes the program reads */
+    uint32_t        prog_serial, const_serial;
+    uint32_t        const_vs;               /* the vs_serial constants_serial is for */
+    float           current[NV_VERTEX_ATTRS][4];    /* and the values it covers */
+    float           ffp[NV2A_FFP_C_COUNT][4];
+    float           edge[5][4];             /* out of sight: left of the clip
+                                             * rectangle, right, above, below;
+                                             * behind the viewer (raw_hidden) */
+} s_raw = { .program = -1, .textured = -1 };
+
+static uint32_t *s_ridx;                    /* quads as triangles */
+
+/* RECOMP_EXEC_PROFILE's share for raw batches. */
+static uint64_t s_prof_raw, s_prof_raw_b, s_prof_raw_v, s_prof_raw_i,
+                s_prof_raw_out;
+
+static int raw_wanted(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        /* These look at, or change, what the transform here does. */
+        static const char *const here[] = {
+            "RECOMP_NO_VSH", "RECOMP_TRACE_TEX0", "RECOMP_FFP_TRACE",
+            "RECOMP_VSH_TRACE", "RECOMP_VSH_DUMP", "RECOMP_VSH_CHECK",
+            "RECOMP_VSH_BATCH_CHECK", "RECOMP_FFP_FLIP_NORMALS",
+            "RECOMP_FFP_RAW_TEXCOORDS", "RECOMP_CLIP_NEAR_Z" };
+        const char *e = getenv("RECOMP_PB_RAW");
+        size_t i;
+
+        on = !(e && e[0] == '0');
+        for (i = 0; i < sizeof here / sizeof here[0]; i++)
+            if (getenv(here[i]))
+                on = 0;
+    }
+    return on && s_backend && s_backend->draw_raw && s_ftrace != 2;
+}
+
+/* Whether an attribute's array is anywhere. In a batch whose vertices came with
+ * the pushbuffer an offset counts from the first of them, and 0 is one. */
+static int raw_placed(const VertexAttr *at)
+{
+    return at->offset || s_gpu.inline_active;
+}
+
+/* An attribute's array as fetch_attr reads it: 1 there is one, 0 there is none
+ * (its current value, or 0, 0, 0, 1), -1 one only the CPU path can read. */
+static int raw_array(uint32_t a)
+{
+    const VertexAttr *at = &s_gpu.attr[a];
+
+    if (!at->size || !at->stride)
+        return 0;
+    if (!raw_placed(at) || !(at->type <= 2 || (at->type >= 4 && at->type <= 6)))
+        return -1;
+    return 1;
+}
+
+static uint8_t raw_slot(const VertexAttr *at)
+{
+    return at->size && at->stride && raw_placed(at) ? (uint8_t)(at - s_gpu.attr)
+                                                    : NV2A_VS_NO_SLOT;
+}
+
+/* The vertex shader the state in force needs, into s_raw.key. Called when
+ * something it depends on may have changed. */
+static void raw_vertex_stage(int program)
+{
+    Nv2aVsKey *k = &s_raw.key;
+    uint16_t need;
+    uint32_t a, s, j;
+    int fresh = program != s_raw.program;
+
+    s_raw.ok = 0;
+    if (program) {
+        if (fresh || s_raw.prog_serial != nv2a_vsh_program_serial()) {
+            const uint32_t (*code)[4] = nv2a_vsh_program_memory();
+            uint32_t at = nv2a_vsh_start_slot(), n = 0;
+
+            memset(k, 0, offsetof(Nv2aVsKey, code));
+            k->program = 1;
+            while (at < NV2A_VSH_SLOTS && n < NV2A_VS_MAX_CODE) {
+                memcpy(k->code[n], code[at], sizeof k->code[n]);
+                /* Dword 0 is unused; a title may leave anything there. */
+                k->code[n][0] = 0;
+                if (k->code[n++][3] & 1u)
+                    break;
+                at++;
+            }
+            k->count = n && (k->code[n - 1][3] & 1u) ? (uint16_t)n : 0;
+            s_raw.prog_serial = nv2a_vsh_program_serial();
+            s_raw.inputs = nv2a_vs_program_inputs((const uint32_t (*)[4])k->code,
+                                                  k->count, NULL, NULL, NULL);
+        }
+        if (!k->count)
+            return;
+        need = s_raw.inputs;
+    } else {
+        const uint32_t cm = s_reg[0x0298 / 4] & 0x3Fu;
+        int dirs = 0;
+
+        memset(k, 0, offsetof(Nv2aVsKey, code));
+        k->color_slot = raw_slot(color_attr());
+        k->tex_slot[0] = raw_slot(texcoord_attr());
+        for (s = 1; s < 4; s++)
+            k->tex_slot[s] = raw_slot(&s_gpu.attr[9 + s]);
+        k->normal = raw_slot(&s_gpu.attr[2]) != NV2A_VS_NO_SLOT;
+        need = 1;
+        for (s = 0; s < 4; s++) {
+            for (j = 0; j < 4; j++) {
+                uint8_t g = NV2A_TEXGEN_NONE;
+                switch (s_reg[(0x03C0 + 16u * s + 4u * j) / 4]) {
+                case 0:      break;
+                case 0x2400: g = NV2A_TEXGEN_EYE; break;
+                case 0x2401: g = NV2A_TEXGEN_OBJECT; break;
+                case 0x2402: g = NV2A_TEXGEN_SPHERE; break;
+                case 0x8511: g = NV2A_TEXGEN_NORMAL; break;
+                case 0x8512: g = NV2A_TEXGEN_REFLECTION; break;
+                default:     return;           /* a mode nobody has met */
+                }
+                k->texgen[s][j] = g;
+                dirs |= g >= NV2A_TEXGEN_SPHERE;
+            }
+            if (s_reg[(0x0420 + 4u * s) / 4])
+                k->texmat |= (uint8_t)(1u << s);
+            if (k->tex_slot[s] != NV2A_VS_NO_SLOT)
+                need |= (uint16_t)(1u << k->tex_slot[s]);
+        }
+        if (s_reg[0x0314 / 4] && k->normal) {
+            k->lit = 1;
+            k->color_material = (uint8_t)cm;
+            k->light_mask = (uint16_t)s_reg[0x03BC / 4];
+            if ((cm & 3) == 2 || ((cm >> 2) & 3) == 2 || ((cm >> 4) & 3) == 2)
+                need |= 1u << 4;
+        }
+        if (k->color_slot != NV2A_VS_NO_SLOT)
+            need |= (uint16_t)(1u << k->color_slot);
+        /* Half a level's meshes carry normals nothing reads: not a different
+         * shader for that. */
+        k->normal = k->normal && (k->lit || dirs);
+        if (k->normal)
+            need |= 1u << 2;
+    }
+
+    k->arrays = k->packed = k->snorm16 = k->snorm16_w = k->current = 0;
+    for (a = 0; a < 16; a++) {
+        uint16_t bit = (uint16_t)(1u << a);
+        int have;
+        if (!(need & bit))
+            continue;
+        have = raw_array(a);
+        if (have < 0)
+            return;
+        if (have) {
+            k->arrays |= bit;
+            if (s_gpu.attr[a].type == 6)
+                k->packed |= bit;
+            if (s_gpu.attr[a].type == 1) {
+                k->snorm16 |= bit;
+                if (s_gpu.attr[a].size >= 4)
+                    k->snorm16_w |= bit;
+            }
+        } else if (!s_gpu.attr[a].size || !program) {
+            k->current |= bit;
+        }
+    }
+    if (!(k->arrays & 1u))
+        return;                                /* no position array */
+    nv2a_vs_key_finish(k);
+    s_raw.program = program;
+    s_raw.ok = 1;
+    if (!s_raw.b.vs_serial || !nv2a_vs_key_equal(k, &s_raw.handed)) {
+        memcpy(&s_raw.handed, k, sizeof *k);
+        s_raw.b.vs_hash = nv2a_vs_key_hash(k);
+        s_raw.b.vs_serial++;
+    }
+}
+
+/* The fixed-function unit's constants (NV2A_FFP_C_*). Returns whether any that
+ * the shader reads changed. */
+static int raw_ffp_constants(void)
+{
+    static float was[NV2A_FFP_C_COUNT][4];
+    float (*c)[4] = s_raw.ffp;
+    const float L = (float)s_gpu.clip_x - 2.0f,
+                R = (float)(s_gpu.clip_x + s_gpu.clip_w) + 2.0f,
+                T = (float)s_gpu.clip_y - 2.0f,
+                B = (float)(s_gpu.clip_y + s_gpu.clip_h) + 2.0f;
+    uint32_t i, j;
+
+    memcpy(was, c, sizeof was);
+    memcpy(c[NV2A_FFP_C_COMPOSITE], s_gpu.composite, sizeof s_gpu.composite);
+    memcpy(c[NV2A_FFP_C_OFFSET], nv2a_vsh_constant(59), 16);
+    memcpy(c[NV2A_FFP_C_MODELVIEW], &s_reg[0x0480 / 4], 64);
+    for (i = 0; i < 3; i++) {
+        c[NV2A_FFP_C_AMBIENT][i] = reg_f(0x0A10 + 4 * i);
+        c[NV2A_FFP_C_EMISSION][i] = reg_f(0x03A8 + 4 * i);
+    }
+    c[NV2A_FFP_C_AMBIENT][3] = reg_f(0x03B4);
+    for (i = 0; i < NV_LIGHTS; i++) {
+        uint32_t b = 0x1000 + i * 0x80;
+        float (*l)[4] = &c[NV2A_FFP_C_LIGHT + 4 * i];
+        int local = ((s_reg[0x03BC / 4] >> (2 * i)) & 3) != 1;
+        for (j = 0; j < 3; j++) {
+            l[0][j] = reg_f(b + 4 * j);
+            l[1][j] = reg_f(b + 0x0C + 4 * j);
+            l[2][j] = reg_f(b + (local ? 0x5C : 0x34) + 4 * j);
+            l[3][j] = reg_f(b + 0x68 + 4 * j);
+        }
+        l[3][3] = reg_f(b + 0x24);
+    }
+    memcpy(c[NV2A_FFP_C_PLANE], &s_reg[0x0840 / 4], 256);
+    memcpy(c[NV2A_FFP_C_TEXMAT], &s_reg[0x06C0 / 4], 256);
+
+    /* What lies outside the clip rectangle: a linear function of the position
+     * for each side, positive outside (2 pixels of margin). Beyond the left
+     * edge is (x / w + off) * aa < L, which with w in front is
+     * x + (off - L / aa) * w < 0. The last is w short of the near clip. */
+    for (j = 0; j < 4; j++) {
+        const float *m = s_gpu.composite, *off = c[NV2A_FFP_C_OFFSET];
+        s_raw.edge[0][j] = -(m[j] + (off[0] - L / s_gpu.aa_sx) * m[12 + j]);
+        s_raw.edge[1][j] =   m[j] + (off[0] - R / s_gpu.aa_sx) * m[12 + j];
+        s_raw.edge[2][j] = -(m[4 + j] + (off[1] - T / s_gpu.aa_sy) * m[12 + j]);
+        s_raw.edge[3][j] =   m[4 + j] + (off[1] - B / s_gpu.aa_sy) * m[12 + j];
+        s_raw.edge[4][j] = -m[12 + j] + (j == 3 ? NV_CLIP_W : 0.0f);
+    }
+    return memcmp(was, c, (size_t)s_raw.key.constants * 16) != 0;
+}
+
+/* The bounds of n positions (three floats, stride apart). */
+static void raw_bounds(const uint8_t *p, uint32_t stride, uint32_t n,
+                       float lo[4], float hi[4])
+{
+    uint32_t i;
+#if defined(NV_SSE2)
+    /* Three floats loaded without reading a fourth: the last vertex may end
+     * where guest memory does. The bounds go second below: with a NaN in
+     * either, min and max return their second operand, so a vertex that is one
+     * changes nothing, and bounds that start as one stay so (raw_hidden then
+     * hides nothing). */
+    __m128 a, b;
+    a = b = _mm_movelh_ps(_mm_castpd_ps(_mm_load_sd((const double *)p)),
+                          _mm_load_ss((const float *)(p + 8)));
+    for (i = 1; i < n; i++) {
+        __m128 v;
+        p += stride;
+        v = _mm_movelh_ps(_mm_castpd_ps(_mm_load_sd((const double *)p)),
+                          _mm_load_ss((const float *)(p + 8)));
+        a = _mm_min_ps(v, a);
+        b = _mm_max_ps(v, b);
+    }
+    _mm_storeu_ps(lo, a);
+    _mm_storeu_ps(hi, b);
+#else
+    float v[3];
+    int k;
+    memcpy(lo, p, 12);
+    memcpy(hi, p, 12);
+    for (i = 1; i < n; i++) {
+        p += stride;
+        memcpy(v, p, 12);
+        for (k = 0; k < 3; k++) {
+            if (v[k] < lo[k]) lo[k] = v[k];
+            if (v[k] > hi[k]) hi[k] = v[k];
+        }
+    }
+#endif
+}
+
+/* The least value of m . (p, 1) over the box. */
+static float raw_least(const float m[4], const float lo[4], const float hi[4])
+{
+    float s = m[3];
+    int i;
+    for (i = 0; i < 3; i++)
+        s += m[i] < 0.0f ? m[i] * hi[i] : m[i] * lo[i];
+    return s;
+}
+
+/* Whether nothing of a fixed-function batch can be seen, by its object-space
+ * bounding box: all of it beyond one side of the clip rectangle, or behind the
+ * viewer. */
+static int raw_hidden(const uint8_t *p, uint32_t stride, uint32_t n)
+{
+    float lo[4], hi[4];
+    int i;
+
+    raw_bounds(p, stride, n, lo, hi);
+    for (i = 0; i < 5; i++)
+        if (raw_least(s_raw.edge[i], lo, hi) > 0.0f)
+            return 1;
+    return 0;
+}
+
+/* A batch dealt with: what the periodic report and the presents read. */
+static void raw_count(int program, const Nv2aRawBatch *b)
+{
+    s_gpu.tris_drawn += b->prim == NV_PRIM_TRIANGLES ? b->index_count / 3
+                                                     : b->index_count - 2;
+    if (program) {
+        s_gpu.batches_program++;
+        s_gpu.verts_program += b->index_count;
+    } else {
+        s_gpu.batches_ffp++;
+    }
+    note_drawn();
+}
+
+/* Offer the batch to the back end. 1: it is drawn (or cannot be seen). */
+static int raw_draw(void)
+{
+    Nv2aRawBatch *b = &s_raw.b;
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    const uint32_t *idx = s_gpu.idx;
+    uint32_t n = s_gpu.idx_count, lo, hi, i, base, end, m, stride;
+    uint64_t t0 = 0;
+    int program = batch_uses_program(), textured, moved, current, seq;
+    Nv2aRawAttr layout[16];
+
+    if (nv2a_pb_exec_prof_on())
+        t0 = prof_ns();
+    if (surface_bpp() != 4 && surface_bpp() != 2)
+        return 0;
+    if (program && nv2a_vsh_writes_constants())
+        return 0;
+
+    /* The vertex stage. The attributes of a batch in the pushbuffer are not
+     * what the format registers say (draw_inline_array, draw_immediate). */
+    if (program != s_raw.program || (s_dirty & MC_FORMAT)
+            || s_gpu.inline_active != s_raw.inline_kind
+            || (program ? s_raw.prog_serial != nv2a_vsh_program_serial()
+                        : (s_dirty & MC_XF) != 0)) {
+        raw_vertex_stage(program);
+        s_raw.inline_kind = s_gpu.inline_active;
+        s_dirty |= MC_XF;                      /* constants for another shader */
+        s_dirty &= ~(uint32_t)MC_FORMAT;
+        if (!s_raw.ok)
+            s_raw.program = -1;                /* look again next time */
+    }
+    if (!s_raw.ok)
+        return 0;
+
+    /* Its uniforms. The viewport offset is a constant any upload can reach. */
+    current = s_raw.key.current && (s_dirty & MC_CURRENT)
+           && memcmp(s_raw.current, s_gpu.imm_attr, sizeof s_raw.current) != 0;
+    moved = (s_dirty & MC_XF) != 0 || current
+            || (program ? s_raw.const_serial != nv2a_vsh_constants_serial()
+                        : memcmp(s_raw.ffp[NV2A_FFP_C_OFFSET],
+                                 nv2a_vsh_constant(59), 16) != 0);
+    if (moved) {
+        Nv2aVsHead was = s_raw.head, *h = &s_raw.head;
+        uint32_t fm = s_gpu.fog_mode;
+        int same = 0;
+
+        if (!program)
+            same = !raw_ffp_constants();
+        h->aa[0] = s_gpu.aa_sx;
+        h->aa[1] = s_gpu.aa_sy;
+        h->aa[2] = near_plane_z();
+        h->fog[0] = !s_gpu.fog_enable ? 0.0f
+                  : fm == 0x800 || fm == 0x802 ? 1.0f
+                  : fm == 0x801 || fm == 0x803 ? 2.0f : 3.0f;
+        h->fog[1] = s_gpu.fog_param[0];
+        h->fog[2] = s_gpu.fog_param[1];
+        h->fog[3] = fm == 0x802 || fm == 0x803 || fm == 0x804 ? 1.0f : 0.0f;
+        s_raw.const_serial = nv2a_vsh_constants_serial();
+        if (!same || current || b->vs_serial != s_raw.const_vs
+                || memcmp(&was, h, sizeof was) != 0)
+            b->constants_serial++;
+        s_raw.const_vs = b->vs_serial;
+        memcpy(s_raw.current, s_gpu.imm_attr, sizeof s_raw.current);
+        s_dirty &= ~(uint32_t)(MC_XF | MC_CURRENT);
+    }
+
+    /* The arrays it reads must be one interleaved stream. A title may declare
+     * more than its vertices hold (THUG: two sets of coordinates past the end
+     * of a 24-byte one), and such an attribute reads the next vertex. */
+    base = ~0u;
+    end = 0;
+    stride = s_gpu.attr[0].stride;
+    for (i = 0, m = s_raw.key.arrays; m; i++, m >>= 1) {
+        const VertexAttr *at = &s_gpu.attr[i];
+        if (!(m & 1))
+            continue;
+        if (at->stride != stride || !raw_placed(at))
+            return 0;
+        if (at->offset < base)
+            base = at->offset;
+    }
+    memset(layout, 0, sizeof layout);
+    for (i = 0, m = s_raw.key.arrays; m; i++, m >>= 1) {
+        const VertexAttr *at = &s_gpu.attr[i];
+        uint32_t off = at->offset - base, e = off + attr_elem_bytes(at);
+        if (!(m & 1))
+            continue;
+        if (e > stride + 64)
+            return 0;                          /* separate streams */
+        if (e > end)
+            end = e;
+        layout[i].offset = (uint16_t)off;
+        layout[i].type = (uint8_t)at->type;
+        layout[i].size = (uint8_t)(at->size < 4 ? at->size : 4);
+    }
+    if (b->stride != stride || memcmp(b->attr, layout, sizeof layout) != 0) {
+        memcpy(b->attr, layout, sizeof layout);
+        b->stride = stride;
+        b->layout_serial++;
+    }
+
+    /* The primitive, as GL and D3D have it. */
+    switch (s_gpu.prim) {
+    case NV_PRIM_TRIANGLES:
+        n -= n % 3;
+        b->prim = NV_PRIM_TRIANGLES;
+        break;
+    case NV_PRIM_TRIANGLE_STRIP:
+        if (!strip_alt_winding())
+            return 0;                          /* not a strip as hardware winds it */
+        b->prim = NV_PRIM_TRIANGLE_STRIP;
+        break;
+    case NV_PRIM_TRIANGLE_FAN:
+    case NV_PRIM_POLYGON:
+        b->prim = NV_PRIM_TRIANGLE_FAN;
+        break;
+    case NV_PRIM_QUADS:
+    case NV_PRIM_QUAD_STRIP: {
+        uint32_t step = s_gpu.prim == NV_PRIM_QUADS ? 4 : 2, o = 0;
+        if (!s_ridx && !(s_ridx = (uint32_t *)calloc(NV_MAX_INDICES * 3, sizeof *s_ridx)))
+            return 0;
+        for (i = 0; i + 3 < n; i += step) {
+            uint32_t *t = &s_ridx[o];
+            t[0] = idx[i];
+            t[3] = idx[i];
+            if (step == 4) {
+                t[1] = idx[i + 1]; t[2] = idx[i + 2];
+                t[4] = idx[i + 2]; t[5] = idx[i + 3];
+            } else {
+                t[1] = idx[i + 1]; t[2] = idx[i + 3];
+                t[4] = idx[i + 3]; t[5] = idx[i + 2];
+            }
+            o += 6;
+        }
+        idx = s_ridx;
+        n = o;
+        b->prim = NV_PRIM_TRIANGLES;
+        break;
+    }
+    default:
+        return 0;
+    }
+    if (n < 3)
+        return 1;
+
+    lo = hi = idx[0];
+    seq = 1;
+    for (i = 1; i < n; i++) {
+        uint32_t ix = idx[i];
+        lo = ix < lo ? ix : lo;
+        hi = ix > hi ? ix : hi;
+        seq &= ix == idx[0] + i;
+    }
+    if (hi - lo >= NV_MAX_INDICES)
+        return 0;
+    if (s_gpu.inline_active) {
+        if ((uint64_t)base + (uint64_t)hi * stride + end > (uint64_t)s_gpu.inline_count * 4)
+            return 0;
+        mem = (const uint8_t *)s_gpu.inline_buf;
+    } else if (!guest_span_ok((uint64_t)base + (uint64_t)lo * stride,
+                              (hi - lo) * stride + end)) {
+        return 0;
+    }
+    b->indices = seq ? NULL : idx;
+    b->index_count = n;
+    b->first = lo;
+    b->vertex_count = hi - lo + 1;
+    b->vertex_bytes = (hi - lo) * stride + end;
+    b->vertices = mem + base + (size_t)lo * stride;
+
+    if (!program && s_gpu.attr[0].type == 2 && s_gpu.attr[0].size == 3
+            && raw_hidden(b->vertices + b->attr[0].offset, stride, b->vertex_count)) {
+        s_prof_raw_out++;
+        if (s_prof)
+            s_prof_raw += prof_ns() - t0;
+        raw_count(program, b);
+        return 1;
+    }
+
+    /* The pixel side. Where a surface lies depends on what the title has
+     * allocated so far (dma_resolve). */
+    textured = program || !ffp_untextured();
+    if ((s_dirty & MC_PIXEL) || textured != s_raw.textured
+            || xbox_ContiguousAllocatedBytes() != s_raw.allocated) {
+        Nv2aSurface surf = s_raw.surf;
+        Nv2aRenderState rs = s_raw.rs;
+        Nv2aTexture tex[4];
+        Nv2aBatch px = s_raw.pixel;
+
+        memcpy(tex, s_raw.tex, sizeof tex);
+        batch_pixel_state(textured, &s_raw.surf, &s_raw.rs, s_raw.tex, &s_raw.pixel);
+        /* Registers change and change back between batches, and some change
+         * nothing a back end is told: only a real difference counts. */
+        if (memcmp(&px, &s_raw.pixel, sizeof px) != 0
+                || memcmp(&rs, &s_raw.rs, sizeof rs) != 0
+                || memcmp(&surf, &s_raw.surf, sizeof surf) != 0
+                || memcmp(tex, s_raw.tex, sizeof tex) != 0
+                || memcmp(&s_raw.rc, &s_gpu.rc, sizeof s_gpu.rc) != 0) {
+            memcpy(&s_raw.rc, &s_gpu.rc, sizeof s_gpu.rc);
+            b->pixel_serial++;
+        }
+        s_raw.textured = textured;
+        s_raw.allocated = xbox_ContiguousAllocatedBytes();
+        s_dirty &= ~(uint32_t)MC_PIXEL;
+        if (s_gpu.texs[0].valid)
+            note_texture_use();
+    }
+
+    b->surface = &s_raw.surf;
+    b->pixel = &s_raw.pixel;
+    b->vs = &s_raw.key;
+    b->head = &s_raw.head;
+    b->constants = program ? nv2a_vsh_constant_memory() : (const float (*)[4])s_raw.ffp;
+    b->current = (const float (*)[4])s_gpu.imm_attr;
+    if (!s_backend->draw_raw(b))
+        return 0;
+    raw_count(program, b);
+    if (s_prof) {
+        s_prof_raw += prof_ns() - t0;
+        s_prof_raw_b++;
+        s_prof_raw_v += b->vertex_count;
+        s_prof_raw_i += n;
+    }
+    return 1;
+}
+
 static void raster_batch(void)
 {
     uint32_t i;
@@ -4376,6 +5018,8 @@ static void raster_batch(void)
     if (s_gpu.idx_count < 3)
         return;
     if (batch_uses_program() || batch_is_ffp()) {
+        if (raw_wanted() && raw_draw())
+            return;
         raster_batch_program();
         return;
     }
@@ -4741,8 +5385,8 @@ static void draw_primitive(void)
  * strides are ours, and it has not stopped using its.
  *
  * ponytail: each attribute is padded to a whole dword. That is exact for the
- * float and D3DCOLOR formats every inline batch actually uses; a packed
- * sub-dword attribute would need the unpadded layout.
+ * float, D3DCOLOR and SHORT2 formats inline batches have been seen to use; one
+ * that does not fill its last dword would need the unpadded layout.
  */
 static void draw_inline_array(void)
 {
@@ -4752,17 +5396,10 @@ static void draw_inline_array(void)
     memcpy(saved, s_gpu.attr, sizeof saved);
 
     for (a = 0; a < NV_VERTEX_ATTRS; a++) {
-        uint32_t bytes;
         if (!s_gpu.attr[a].size)
             continue;
-        switch (s_gpu.attr[a].type) {
-        case 0:  bytes = 4;                        break;  /* D3DCOLOR   */
-        case 2:  bytes = 4 * s_gpu.attr[a].size;   break;  /* float      */
-        case 4:  bytes = s_gpu.attr[a].size;       break;  /* ubyte norm */
-        default: bytes = 4 * s_gpu.attr[a].size;   break;
-        }
         s_gpu.attr[a].offset = off;
-        off += (bytes + 3u) & ~3u;
+        off += (attr_elem_bytes(&s_gpu.attr[a]) + 3u) & ~3u;
     }
     vsize = off;
     if (!vsize)
@@ -4830,7 +5467,7 @@ static void draw_immediate(void)
 
     /* fetch_attr bounds-checks against inline_count dwords. */
     s_gpu.inline_count = s_gpu.imm_count * IMM_VERTEX_DWORDS;
-    s_gpu.inline_active = 1;
+    s_gpu.inline_active = 2;
     draw_primitive();
     s_gpu.inline_active = 0;
 
@@ -4868,6 +5505,9 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
     uint32_t attr, c;
     float *a;
     v.u = param;
+    /* Several methods set the same value, so a register written with what it
+     * holds may still change one: raw_draw compares the values. */
+    s_dirty |= MC_CURRENT;
 
     if (method >= NV097_SET_VERTEX4F && method < NV097_SET_VERTEX4F + 16) {
         c = (method - NV097_SET_VERTEX4F) / 4;
@@ -4960,6 +5600,7 @@ static void tex_stage_method(uint32_t method, uint32_t param)
     uint32_t stage = (method - NV_TEX_FIRST) / 0x40;
     uint32_t reg = NV_TEX_FIRST + ((method - NV_TEX_FIRST) & 0x3F);
     Texture *t = &s_gpu.texs[stage];
+    Texture was = *t;
 
     switch (reg) {
     case NV097_SET_TEXTURE_OFFSET:
@@ -5007,6 +5648,8 @@ static void tex_stage_method(uint32_t method, uint32_t param)
         break;
     }
     tex_update_valid(t);
+    if (memcmp(&was, t, sizeof was) != 0)
+        s_dirty |= MC_PIXEL;
     if (stage == 0)
         record_tex_reg(method, param);
 }
@@ -5102,6 +5745,42 @@ static void flip_hold_report(void)
 }
 
 static int s_exec_inited;
+static int s_verbose;                   /* RECOMP_PB_EXEC_VERBOSE */
+
+/* A vertex array's offset or format, 0x1720..0x179C: a sixth of a level's
+ * pushbuffer words. */
+static void vertex_array_method(uint32_t method, uint32_t param)
+{
+    VertexAttr *a;
+
+    if (method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT) {
+        /* Resolved here, once, so every consumer -- the rasteriser's
+         * attribute reads and the diagnostics alike -- sees the same
+         * address. A vertex array offset is a DMA-object offset exactly
+         * like a surface offset: physical, and addressable only through
+         * the window when it names contiguous memory. */
+        a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4];
+        a->offset = dma_resolve(param);
+        return;
+    }
+    a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
+    a->type   =  param        & 0x0F;
+    a->size   = (param >> 4)  & 0x0F;
+    if (a->size == 7)                   /* SIZE_3W */
+        a->size = 3;
+    a->stride = (param >> 8)  & 0xFF;
+}
+
+/* The 3D class's register file, and which state a changed word touches. */
+static inline void reg_store(uint32_t method, uint32_t param)
+{
+    uint32_t *r = &s_reg[(method & 0x1FFCu) / 4];
+
+    if (*r != param) {
+        *r = param;
+        s_dirty |= s_mclass[(method & 0x1FFCu) / 4];
+    }
+}
 
 /* SET_TRANSFORM_CONSTANT(i), 0x0B80..0x0BFC on the 3D subchannel, without
  * the general dispatch. A title that skins or animates on the GPU uploads
@@ -5112,7 +5791,7 @@ static int s_exec_inited;
  * setup, the register file, and nv2a_vsh_constant_word. This does the last
  * two, and leaves the word to the dispatcher (returns 0) until the setup has
  * run. RECOMP_PB_CONST_FAST=0 sends every word through the dispatcher. */
-int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+static int short_paths(void)
 {
     static int on = -1;
 
@@ -5120,33 +5799,86 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
         const char *e = getenv("RECOMP_PB_CONST_FAST");
         on = !(e && e[0] == '0');
     }
-    if (!on || !s_exec_inited)
+    return on && s_exec_inited;
+}
+
+int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+{
+    if (!short_paths())
         return 0;
     s_reg[(method & 0x1FFCu) / 4] = param;
     nv2a_vsh_constant_word(param);
     return 1;
 }
 
+/* All n parameters of one method header on the 3D subchannel at once, for the
+ * packets that make up most of a frame: vertex indices, inline vertex data,
+ * transform constants and vertex array registers. Each is what the dispatcher
+ * does with the words one by one, less its checks for every one of them; in a
+ * town's worth of draws the indices alone are over half of the pushbuffer.
+ * `repeat`: the header names the same method for every word. Returns 0, having
+ * done nothing, for any other method and wherever short_paths() or a trace
+ * wants to see the words. */
+int nv2a_pb_exec_run(uint32_t method, int repeat, const uint32_t *w, uint32_t n)
+{
+    uint32_t i, room;
+
+    if (!n || !short_paths() || s_mring_on || s_ftrace == 2)
+        return 0;
+    if (method == NV097_ARRAY_ELEMENT16 && repeat) {
+        uint32_t *ix = &s_gpu.idx[s_gpu.idx_count];
+
+        room = (NV_MAX_INDICES - s_gpu.idx_count) / 2;
+        s_reg[method / 4] = w[n - 1];
+        if (!s_gpu.prim)
+            return 1;
+        if (n > room)
+            n = room;
+        for (i = 0; i < n; i++) {
+            ix[2 * i] = w[i] & 0xFFFFu;
+            ix[2 * i + 1] = w[i] >> 16;
+        }
+        s_gpu.idx_count += 2 * n;
+        return 1;
+    }
+    if (method == NV097_INLINE_ARRAY && repeat) {
+        s_reg[method / 4] = w[n - 1];
+        room = NV_MAX_INLINE - s_gpu.inline_count;
+        if (!s_gpu.prim)
+            return 1;
+        if (n > room)
+            n = room;
+        memcpy(&s_gpu.inline_buf[s_gpu.inline_count], w, n * 4);
+        s_gpu.inline_count += n;
+        return 1;
+    }
+    if (repeat)
+        return 0;
+    if (method >= 0x0B80u && method + 4 * n <= 0x0C00u) {
+        memcpy(&s_reg[method / 4], w, n * 4);
+        nv2a_vsh_constant_words(w, n);
+        return 1;
+    }
+    if (method >= NV097_SET_VERTEX_DATA_ARRAY_OFFSET && !s_verbose
+            && method + 4 * n <= NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4) {
+        for (i = 0; i < n; i++) {
+            reg_store(method + 4 * i, w[i]);
+            vertex_array_method(method + 4 * i, w[i]);
+        }
+        return 1;
+    }
+    return 0;
+}
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
-    if (s_mring_on < 0)
-        s_mring_on = getenv("RECOMP_TRACE_TEX0") != NULL;
-    if (s_mring_on) {
-        uint32_t *r = s_mring[s_mring_n++ & 511];
-        r[0] = subch; r[1] = method; r[2] = param;
-    }
-    /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
-     * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
-     * held 0xFF000000 at times, which put the write outside guest memory). */
-    if (subch == 0 && method == 0x1D70 && !s_sem_va && s_sem_from_fence)
-        s_sem_va = xbox_Nv2aFenceWordVa();
-    if (subch == 0 && method == 0x1D70 && s_sem_va) {
-        uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
-        *(volatile uint32_t *)(mem + s_sem_va) = param;
-        return;
-    }
     if (!s_exec_inited) {
         s_exec_inited = 1;
+        /* Read once, here: this function runs for every method, and an
+         * uncached getenv in it was a quarter of the executor's time. */
+        s_mring_on = getenv("RECOMP_TRACE_TEX0") != NULL;
+        s_verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
+        mclass_init();
         s_gpu.aa_sx = s_gpu.aa_sy = 1.0f;
         /* Stencil state as the hardware resets it: GL_ALWAYS, masks 0xFF,
          * GL_KEEP, until the title says otherwise. */
@@ -5162,16 +5894,30 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.min_x = s_gpu.min_y = 1e30f;
         s_gpu.max_x = s_gpu.max_y = -1e30f;
     }
-    if (subch == 0)                        /* the 3D class's register file */
-        s_reg[(method & 0x1FFCu) / 4] = param;
+    if (s_mring_on) {
+        uint32_t *r = s_mring[s_mring_n++ & 511];
+        r[0] = subch; r[1] = method; r[2] = param;
+    }
+    if (subch == 0) {
+        /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names
+         * the semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men
+         * Legends it held 0xFF000000 at times, which put the write outside
+         * guest memory). */
+        if (method == 0x1D70) {
+            if (!s_sem_va && s_sem_from_fence)
+                s_sem_va = xbox_Nv2aFenceWordVa();
+            if (s_sem_va) {
+                uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+                *(volatile uint32_t *)(mem + s_sem_va) = param;
+                return;
+            }
+        }
+        reg_store(method, param);
+    }
     /* Bring-up: the first parameters each surface method carries. A wrong
      * pitch or clip is indistinguishable from a method never arriving unless
-     * the values are visible. Cached: this runs for every method, and an
-     * uncached getenv here was a quarter of the executor's time. */
-    static int verbose = -1;
-    if (verbose < 0)
-        verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
-    if (verbose) {
+     * the values are visible. */
+    if (s_verbose) {
         static int shown[8];
         int slot = -1;
         switch (method) {
@@ -5200,9 +5946,16 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             fprintf(stderr, "[FTRACE]   m %u:%04X = %08X%c", subch, method,
                     param, 10);
     }
-    if (subch == 0 && method >= NV_TEX_FIRST && method <= NV_TEX_LAST) {
-        tex_stage_method(method, param);
-        return;
+    if (subch == 0 && method >= NV097_SET_VERTEX_DATA_ARRAY_OFFSET
+            && method <= NV_TEX_LAST) {
+        if (method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4) {
+            vertex_array_method(method, param);
+            return;
+        }
+        if (method >= NV_TEX_FIRST) {
+            tex_stage_method(method, param);
+            return;
+        }
     }
     /* XDK D3D's KickOff (found in a title's statically linked D3D, which
      * reads it back; see d3d8ltcg-device-context.md) ends every kick with
@@ -5285,6 +6038,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.dma_color_base = dma_object_base(param, &ok);
         dma_object_note("colour", param, s_gpu.dma_color_base, ok);
         s_gpu.color_offset = s_gpu.dma_color_base + s_gpu.color_offset_raw;
+        s_dirty |= MC_PIXEL;           /* the same handle may name another base */
         break;
     }
     case NV097_SET_CONTEXT_DMA_ZETA_M: {
@@ -5293,6 +6047,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.dma_zeta_base = dma_object_base(param, &ok);
         dma_object_note("zeta", param, s_gpu.dma_zeta_base, ok);
         s_gpu.zeta_offset = s_gpu.dma_zeta_base + s_gpu.zeta_offset_raw;
+        s_dirty |= MC_PIXEL;
         break;
     }
     case NV097_SET_COLOR_CLEAR_VALUE:
@@ -5562,13 +6317,23 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                         " interpreter %.2f ms (%d instructions) | %.1f walks\n",
                         s_prof_walk * k, s_prof_xf * k, s_prof_asm * k,
                         s_prof_flush * k,
-                        (s_prof_walk - s_prof_xf - s_prof_asm - s_prof_flush) * k,
+                        (s_prof_walk - s_prof_xf - s_prof_asm - s_prof_flush
+                         - s_prof_raw) * k,
                         s_prof_batches / 120.0, s_prof_verts / 120.0,
                         s_prof_unique / 120.0, s_prof_big / 120.0,
                         s_prof_bigb / 120.0, s_prof_ffp_v / 120.0,
                         s_prof_ffp_lit / 120.0, s_prof_ffp_ns * k,
                         s_prof_prog_v / 120.0, s_prof_gather * k, s_prof_run * k,
                         nv2a_vsh_program_length(), s_prof_walks / 120.0);
+                if (s_prof_raw_b || s_prof_raw_out)
+                    fprintf(stderr, "[EXECPROF] per frame, transformed by the back end:"
+                            " %.0f batches, %.0f vertices,"
+                            " %.0f indices in %.2f ms; %.0f batches out of sight\n",
+                            s_prof_raw_b / 120.0,
+                            s_prof_raw_v / 120.0, s_prof_raw_i / 120.0,
+                            s_prof_raw * k, s_prof_raw_out / 120.0);
+                s_prof_raw = s_prof_raw_b = s_prof_raw_v = s_prof_raw_i = 0;
+                s_prof_raw_out = 0;
                 s_prof_walks = 0;
                 s_prof_gather = s_prof_run = s_prof_prog_v = 0;
                 s_prof_ffp_v = s_prof_ffp_ns = s_prof_ffp_lit = 0;
@@ -5578,7 +6343,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             }
         }
 
-        if (verbose) {
+        if (s_verbose) {
             static unsigned n;
             if (n++ < 8) {
                 fprintf(stderr, "  [GPU] flip %u: read=%u write=%u\n",
@@ -5700,28 +6465,64 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         }
         if (method >= NV_TEX_FIRST && method <= NV_TEX_LAST)
             record_tex_reg(method, param);
-        if (method >= NV097_SET_VERTEX_DATA_ARRAY_OFFSET
-                && method < NV097_SET_VERTEX_DATA_ARRAY_OFFSET + NV_VERTEX_ATTRS * 4) {
-            /* Resolved here, once, so every consumer -- the rasteriser's
-             * attribute reads and the diagnostics alike -- sees the same
-             * address. A vertex array offset is a DMA-object offset exactly
-             * like a surface offset: physical, and addressable only through
-             * the window when it names contiguous memory. */
-            s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4].offset =
-                dma_resolve(param);
-        } else if (method >= NV097_SET_VERTEX_DATA_ARRAY_FORMAT
-                && method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4) {
-            VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
-            a->type   =  param        & 0x0F;
-            a->size   = (param >> 4)  & 0x0F;
-            if (a->size == 7)                   /* SIZE_3W */
-                a->size = 3;
-            a->stride = (param >> 8)  & 0xFF;
-        } else if (!imm_vertex_method(method, param)) {
+        if (!imm_vertex_method(method, param))
             note_unhandled(method, param);
-        }
         break;
     }
+}
+
+uint32_t nv2a_pb_exec_flips(void) { return s_gpu.flips; }
+
+/* The state the executor holds, as the methods that rebuild it in a fresh one
+ * (nv2a_pb_capture.c): every register the title has set, less the methods that
+ * act rather than set; then the vertex program, the constants and the current
+ * vertex attributes from where they are kept, since the registers only hold
+ * the last word that went through each port. `seen` says whether the title
+ * ever sent a method (nv2a_pb_scan_seen). */
+void nv2a_pb_exec_emit_state(int (*seen)(uint32_t subch, uint32_t method),
+                             void (*emit)(uint32_t method, uint32_t param))
+{
+    const uint32_t (*prog)[4] = nv2a_vsh_program_memory();
+    const float (*con)[4] = nv2a_vsh_constant_memory();
+    uint32_t m, i, k, u;
+
+    for (m = 0x0114; m < 0x2000; m += 4) {
+        if (!seen(0, m))
+            continue;
+        if (m == NV097_FLIP_INCREMENT_WRITE || m == NV097_FLIP_STALL
+                || (m >= 0x0B00 && m < 0x0C00)             /* program, constants */
+                || (m >= 0x1500 && m < 0x1720)             /* SET_VERTEX3F/4F */
+                || (m >= 0x17C8 && m < 0x17D4)             /* reports */
+                || (m >= NV097_SET_BEGIN_END && m < 0x1B00)/* draws, attributes */
+                || (m >= 0x1D6C && m <= 0x1D70)            /* semaphore */
+                || m == NV097_CLEAR_SURFACE
+                || m == 0x1E9C || m == 0x1EA4)             /* load positions */
+            continue;
+        if (m >= NV_TEX_FIRST && m <= NV_TEX_LAST
+                && (m & 0x3F) == (NV097_SET_TEXTURE_IMAGE_RECT & 0x3F)) {
+            /* FORMAT, emitted before it, gives a swizzled texture its size: this
+             * register may still hold that of a linear one before it. */
+            const Texture *t = &s_gpu.texs[(m - NV_TEX_FIRST) / 0x40];
+            emit(m, t->width << 16 | (t->height & 0xFFFF));
+            continue;
+        }
+        emit(m, s_reg[m / 4]);
+    }
+    emit(0x1E9C, 0);
+    for (i = 0; i < NV2A_VSH_SLOTS * 4; i++)
+        emit(0x0B00 + (i & 31) * 4, prog[i / 4][i & 3]);
+    emit(0x1EA4, 0);
+    for (i = 0; i < NV2A_VSH_CONSTANTS * 4; i++) {
+        memcpy(&u, &con[i / 4][i & 3], 4);
+        emit(0x0B80 + (i & 31) * 4, u);
+    }
+    emit(0x1E9C, nv2a_vsh_load_slot());
+    emit(0x1EA4, nv2a_vsh_constant_load());
+    for (i = 1; i < NV_VERTEX_ATTRS; i++)
+        for (k = 0; k < 4; k++) {
+            memcpy(&u, &s_gpu.imm_attr[i][k], 4);
+            emit(NV097_SET_VERTEX_DATA4F_M + i * 16 + k * 4, u);
+        }
 }
 
 /* Find where the title actually wrote its quad.

@@ -15,6 +15,7 @@
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE   /* glibc declares dladdr/Dl_info (RECOMP_WATCH) only under it */
 #endif
+#include "nv2a_pb_capture.h"
 #include "xbox_memory_layout.h"
 #include "kernel.h"
 #include "guest_vmem.h"
@@ -1709,6 +1710,7 @@ static void xbox_Nv2aAckStart(void)
 {
     dsp_ack_init();
     poke_init();
+    nv2a_pb_capture_init();                 /* RECOMP_PB_CAPTURE */
     g_nv2a_ack_stop = 0;
     g_nv2a_ack_thread = CreateThread(NULL, 0, nv2a_ack_thread,
                                      g_nv2a_memory, 0, NULL);
@@ -1716,6 +1718,18 @@ static void xbox_Nv2aAckStart(void)
         fprintf(stderr, "  NV2A busy-bit ack: %zu register(s) acknowledged\n",
                 sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]));
     }
+}
+
+/* Stop the thread above: a replay (nv2a_pb_capture.h) drives the executor
+ * itself, and this one would spin on a core next to it. */
+void xbox_Nv2aAckStop(void)
+{
+    if (!g_nv2a_ack_thread)
+        return;
+    InterlockedExchange(&g_nv2a_ack_stop, 1);
+    WaitForSingleObject(g_nv2a_ack_thread, 1000);
+    CloseHandle(g_nv2a_ack_thread);
+    g_nv2a_ack_thread = NULL;
 }
 
 /* Separate allocation for Xbox kernel address space (0x80010000+).
@@ -4397,6 +4411,13 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
 uint32_t xbox_ContiguousAllocatedBytes(void)
 {
     return g_contig_high;
+}
+
+/* A replayed capture's own mark (nv2a_pb_capture.c): the title that allocated
+ * the memory is not running. */
+void xbox_ContiguousSetHighWater(uint32_t bytes)
+{
+    g_contig_high = bytes;
 }
 
 /* The in-use map, one byte per 4 KB page of the window: for a device model

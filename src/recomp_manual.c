@@ -23,6 +23,7 @@
  *   - Intercept D3D/audio calls for custom rendering or sound
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stddef.h>   /* ptrdiff_t */
@@ -102,10 +103,44 @@ static double host_seconds(void)
  * original whole-vblank arithmetic (so does the overlay's switch).
  *
  * Original: cdecl, no arguments, plain `ret`; returns the average in xmm0. */
+static double s_game_60ths;     /* game time at this frame's start, in 1/60 s, */
+static double s_frame_60ths;    /* and this frame's length (sub_001741F0) */
+
+/* The console's frame, a vblank, while the port draws several: the number of
+ * this frame (from 1), and that of the first frame drawn in this vblank.
+ * They are the same number at 60 fps and below, where every frame counts. */
+static uint32_t s_frame = 1, s_vblank_frame = 1;
+
+/* This frame in the console's frames, for what the original steps by a fixed
+ * amount each frame. */
+static float frame_steps(void)
+{
+    return g_thug_settings.vblank_timing ? 1.0f : MEMF(0x35F030);
+}
+
+static double frame_length(void)
+{
+    double len = RECOMP_FP_PC((double)MEMF(0x2408AC) / MEMF(0x2408B0));
+
+    return RECOMP_FP_PC(len * MEMF(0x35F030));
+}
+
+/* This frame in whole milliseconds of game time, for what counts those: over
+ * the frames they add up to 16 per 1/60 s, what the console counts of its
+ * 16.7, at any frame rate. */
+static int32_t frame_ms(void)
+{
+    if (g_thug_settings.vblank_timing)
+        return (int32_t)RECOMP_FP_PC(frame_length() * 1000.0);
+    return (int32_t)(floor((s_game_60ths + frame_length() * 60.0) * 16.0) -
+                     floor(s_game_60ths * 16.0));
+}
+
 void sub_00173F80(void)
 {
     static double last, hist[4] = { 1.0, 1.0, 1.0, 1.0 };
     static unsigned n;
+    static double since;                /* vblanks since the last one counted */
     double avg, raw;
     float refresh;
 
@@ -137,8 +172,406 @@ void sub_00173F80(void)
     }
     MEMF(0x35F030) = (float)avg;
     MEMD(0x35F038) = raw;
+    s_game_60ths += s_frame_60ths;
+    s_frame_60ths = frame_length() * 60.0;
+
+    /* A vblank begins with the frame nearest to it. Frames longer than one
+     * each count once, as on the console, and what is left over is dropped. */
+    s_frame++;
+    since += avg;
+    if (since >= 1.0 - (avg < 1.0 ? avg : 1.0) * 0.5) {
+        s_vblank_frame = s_frame;
+        since = since - 1.0 > 0.5 ? 0.5 : since - 1.0;
+    }
     g_xmm0.f[0] = (float)avg;
     g_esp += 4;                     /* `ret` */
+}
+
+/* FrameLength(): this frame's length in seconds of game time, slow motion
+ * included (slomo [0x2408AC] / refresh [0x2408B0] * [0x35F030]).
+ *
+ * Nine callers count whole milliseconds of it, (int)(FrameLength() * 1000), and
+ * drop the rest, as do script waits (sub_0001D360 below, and with them every
+ * menu animation): the goals' clocks, splats, animated textures. A frame of the
+ * console's is 16.7 ms and they count 16. The shorter the frame, the more is
+ * lost: 6 of 6.9 ms at 144 fps, 1 of 1.4 at 700, and above 1000 fps they
+ * count nothing, so a menu stops at its first wait. These callers get a value
+ * that comes out as a whole number of milliseconds (and a half, out of reach
+ * of any rounding), and over the frames the numbers add up to 16 per 1/60 s,
+ * as on the console, at any frame rate. With the original timing
+ * (sub_00173F80) they get the original value.
+ *
+ * Original: cdecl, no arguments, plain `ret`; returns in st(0). */
+void sub_001741F0(void)
+{
+    double len = frame_length(), per_second = 1000.0;
+
+    switch (g_thug_settings.vblank_timing ? 0 : MEM32(g_esp)) {
+    case 0x0009B084:                    /* times 60 * (1000 / refresh) */
+        if (MEM32(0x24089C))
+            per_second = 60.0 * (1000 / MEM32(0x24089C));
+        /* fall through */
+    case 0x00088884: case 0x000DD43D: case 0x000DEB6B:
+    case 0x000DF664: case 0x000DF677: case 0x000EBECA: case 0x000F4EE4:
+    case 0x000F9B3C:
+        len = (frame_ms() + 0.5) / per_second;
+        break;
+    }
+    g_fp_top = (g_fp_top + 7u) & 7u;
+    g_fp_stack[g_fp_top] = len;
+    g_esp += 4;                     /* `ret` */
+}
+
+/* One update of a script's wait (Neversoft's CScript), before each command it
+ * runs and once a frame while it waits.
+ *
+ * `wait N seconds` and `wait N frames` count milliseconds, but `wait N
+ * gameframes` (and `one_per_frame`) counts updates. The scripts take a game
+ * frame for 1/60 s: the pause menu turns its board by a fixed angle and waits
+ * one, and so do the skater editor's camera, the late-ollie window, traffic,
+ * blinking text and most particle emitters. At 240 fps all of that ran four
+ * times too fast. Here a script counts one game frame per vblank, at its first
+ * update in it, so at 60 fps and below nothing changes.
+ *
+ * +0x94, the start time of a wait in milliseconds, is free in the other waits:
+ * it holds the frame of the script's last update, and 0 while it runs, so that
+ * the update that follows the `wait` command counts, as in the original. So
+ * does another update within one frame: sub_0001F4B0 and two more run a script
+ * to its end in a loop, where no frame passes.
+ *
+ * Original: thiscall, no arguments, plain `ret`. */
+void sub_0001D360(void)
+{
+    const uint32_t script = g_ecx, type = MEM32(script + 0x9C);
+
+    switch (type) {
+    case 0:                             /* running */
+        MEM32(script + 0x94) = 0;
+        break;
+    case 1: case 10: {                  /* game frames; then one script a frame */
+        uint32_t last = MEM32(script + 0x94);
+
+        MEM32(script + 0x94) = s_frame;
+        if (last >= s_vblank_frame && last != s_frame)
+            break;                      /* this vblank is counted */
+        if (MEM32(script + 0x90)) {
+            MEM32(script + 0x90)--;
+            break;
+        }
+        if (type == 10) {
+            if (MEM8(0x244470))
+                break;
+            MEM8(0x244470) = 1;
+        }
+        MEM32(script + 0x9C) = 0;
+        break;
+    }
+    case 2: {                           /* milliseconds */
+        int32_t left = (int32_t)MEM32(script + 0x98) - frame_ms();
+
+        if (left >= 0)
+            MEM32(script + 0x98) = (uint32_t)left;
+        else if (MEM32(script + 0x94))
+            MEM32(script + 0x98) = 0;   /* no shorter than to the next frame */
+        else
+            MEM32(script + 0x9C) = 0;
+        MEM32(script + 0x94) = 0;
+        break;
+    }
+    case 4: case 5: case 6: case 7: case 8: case 9: {
+        /* until an object says so: its virtual at +0x14, with the script */
+        uint32_t target, sp;
+
+        g_ecx = MEM32(script + 0xA0);
+        target = MEM32(MEM32(g_ecx) + 0x14);
+        PUSH32(g_esp, script);
+        sp = g_esp;
+        PUSH32(g_esp, 0x0001D41Eu);
+#define eax g_eax                       /* the macro's name for it */
+        RECOMP_ICALL_SAFE_AT(target, sp, 0x0001D41Bu);
+#undef eax
+        break;
+    }
+    }
+    g_esp += 4;                         /* `ret` */
+}
+
+/* The angles a 3D screen element is drawn at, `at` those it has.
+ *
+ * A script that turns one (the pause menu's board) sets a new angle each game
+ * frame, sub_0001D360, which is 60 steps a second. In between, the element
+ * turns from one to the next, and gets there when the next is due. An element
+ * nobody turns is drawn at its angles, and at 60 fps and below so is every
+ * one. */
+static void element_turn(uint32_t element, float at[3])
+{
+    static struct turn {
+        uint32_t element, frame;        /* and the last frame that drew it */
+        float shown[3], to[3], left;    /* vblanks until it gets there */
+    } turns[16];
+    struct turn *t = &turns[0];
+    float step = frame_steps();
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        if (turns[i].element == element) {
+            t = &turns[i];
+            break;
+        }
+        if (turns[i].frame < t->frame)
+            t = &turns[i];
+    }
+    if (t->element != element || t->frame + 1 < s_frame) {  /* new here */
+        t->element = element;
+        t->left = 0.0f;
+        for (i = 0; i < 3; i++)
+            t->shown[i] = t->to[i] = at[i];
+    }
+    t->frame = s_frame;
+    for (i = 0; i < 3; i++) {
+        if (at[i] != t->to[i]) {
+            t->to[i] = at[i];
+            t->left = 1.0f;
+        }
+    }
+    if (step > t->left)
+        step = t->left;
+    for (i = 0; i < 3; i++) {
+        float turn = remainderf(t->to[i] - t->shown[i], 6.2831853f);
+
+        t->shown[i] = step < t->left ? t->shown[i] + turn * step / t->left : t->to[i];
+        at[i] = t->shown[i];
+    }
+    t->left -= step;
+}
+
+/* The rotation of a 3D screen element (Neversoft's CElement3d) from its three
+ * angles, in one of six orders. Its one caller is the element's update,
+ * sub_000C68A0, which has just added the element's angular velocities (+0x3C8,
+ * a script's AngVelX/Y/Z) to its angles (+0x3BC) and stored them.
+ *
+ * The velocities are per frame, 0.16 for the arrows and stars over the goals'
+ * people, so at 240 fps those turned four times too fast. Here, where nothing
+ * has used the new angles yet, the step becomes this frame's share of it. The
+ * element is still in the caller's edi.
+ *
+ * Original: cdecl (matrix, x, y, z, order), plain `ret`. */
+void sub_00041E10(void);                /* turn a matrix about x, y, z */
+void sub_00041E40(void);
+void sub_00041E70(void);
+
+void sub_000C5830(void)
+{
+    static void (*const rotate[3])(void) = { sub_00041E10, sub_00041E40, sub_00041E70 };
+    static const uint8_t orders[6][3] = {
+        { 0, 1, 2 }, { 0, 2, 1 }, { 1, 0, 2 }, { 1, 2, 0 }, { 2, 0, 1 }, { 2, 1, 0 }
+    };
+    const uint32_t element = g_edi, matrix = MEM32(g_esp + 4), order = MEM32(g_esp + 20);
+    const float over = 1.0f - frame_steps();
+    float angle[3];
+    int i, turning = 0;
+
+    for (i = 0; i < 3; i++) {
+        float velocity = MEMF(element + 0x3C8 + 4 * i);
+
+        angle[i] = MEMF(g_esp + 8 + 4 * i);
+        if (velocity != 0.0f) {
+            turning = 1;
+            angle[i] -= velocity * over;
+            MEMF(element + 0x3BC + 4 * i) = angle[i];
+        }
+    }
+    if (!turning)
+        element_turn(element, angle);
+    for (i = 0; i < 3 && order < 6; i++) {
+        g_esp -= 4;
+        MEMF(g_esp) = angle[orders[order][i]];
+        g_ecx = matrix;
+        PUSH32(g_esp, 0x000C5940u);
+        rotate[orders[order][i]]();     /* thiscall, `ret 4` */
+    }
+    g_esp += 4;                         /* `ret` */
+}
+
+/* The camera's zoom and height, on their way to a new camera mode's: `left`
+ * seconds to go, and what to add each frame. */
+static void camera_glide(uint32_t value, uint32_t left, uint32_t step)
+{
+    float seconds = frame_steps() / 60.0f;
+
+    if (MEMF(left) <= 0.0f) {
+        MEMF(left) = 0.0f;
+        return;
+    }
+    if (seconds > MEMF(left) && !g_thug_settings.vblank_timing)
+        seconds = MEMF(left);           /* and not past it */
+    MEMF(value) += MEMF(step) * seconds * 60.0f;
+    MEMF(left) -= seconds;
+}
+
+/* Once a frame for the skater's camera (sub_000492A0). It took each frame for
+ * 1/60 s, so at 240 fps a change of camera took a quarter of its time.
+ *
+ * Original: thiscall, no arguments, plain `ret`. */
+void sub_00048000(void)
+{
+    camera_glide(g_ecx + 0xB0, g_ecx + 0xB4, g_ecx + 0xB8);
+    camera_glide(g_ecx + 0xBC, g_ecx + 0xC0, g_ecx + 0xC4);
+    g_esp += 4;                         /* `ret` */
+}
+
+/* How far behind the skater the camera is, and how high: the mode's, times a
+ * zoom for what the skater does (+0xF8: big air, a grind, a lip trick), which
+ * +0xF4 follows by a fixed part (+0xFC) of what is left each frame. That is
+ * four times as quick at 240 fps, so here the part is the one that leaves as
+ * much after 1/60 s at any frame rate. The caller sets it to 1 to jump there,
+ * and keeps xmm3 across the call.
+ *
+ * Original: thiscall (float *above, float *behind), `ret 8`. */
+void sub_00048B30(void)
+{
+    const uint32_t cam = g_ecx, above = MEM32(g_esp + 4), behind = MEM32(g_esp + 8);
+    const float steps = frame_steps();
+
+    if (MEM32(cam + 0x158)) {
+        const uint32_t state = MEM32(cam + 0x15C), physics = MEM32(cam + 0x150);
+        const int in_big_air = MEM8(state + 0x30) && !MEM8(state + 0x48) && !MEM8(state + 0x78);
+        float target = 1.0f, part = MEMF(cam + 0xFC), zoom, distance, height;
+
+        if (!in_big_air)
+            MEM8(cam + 0xF0) = 0;
+        else if (MEM8(state + 0xD8))
+            MEM8(cam + 0xF0) = 1;
+        if (MEM8(cam + 0xF0))
+            target = MEMF(cam + 0x100);
+        else if (MEM32(state + 0x18) == 4)
+            target = MEMF(cam + 0x104);
+        else if (MEM32(state + 0x18) == 3)
+            target = MEMF(cam + 0x108);
+        if (MEM8(physics + 0x19))
+            target *= MEMF(physics + 0x1C);
+        MEMF(cam + 0xF8) = target;
+
+        if (steps != 1.0f)
+            part = 1.0f - powf(1.0f - part, steps);
+        zoom = MEMF(cam + 0xF4);
+        zoom += (target - zoom) * part;
+        MEMF(cam + 0xF4) = zoom;
+
+        distance = MEMF(cam + 0xB0) * zoom;
+        if (MEMF(physics + 0x20) < 0.0f)
+            distance *= (MEMF(physics + 0x20) + MEMF(0x20A1E4)) * MEMF(0x20A1E0)
+                        * MEMF(0x20A1DC) + MEMF(0x20A1D8);
+        MEMF(behind) = distance;
+
+        height = MEM32(state + 0x18) == 3 ? MEMF(cam + 0x120) : MEMF(cam + 0xBC);
+        if (zoom < 1.0f)
+            height = (height - 3.0f) * zoom + 3.0f;
+        MEMF(above) = height;
+    }
+    g_esp += 12;                        /* `ret 8` */
+}
+
+/* The light on a skater, car or pedestrian, going from sun to shade and back:
+ * the brightness at `now` moves towards `target` by 0.02 a frame, and three
+ * factors (ambient and the two lights) follow from it. The step is per 1/60 s
+ * here: at 240 fps the change took a quarter of its time. */
+static void light_ease(uint32_t now, float target, uint32_t factors)
+{
+    const float step = MEMF(0x20BC08) * frame_steps();
+    float light = MEMF(now);
+    int i;
+
+    if (target > light)
+        light = light + step > target ? target : light + step;
+    else if (target < light)
+        light = light - step < target ? target : light - step;
+    MEMF(now) = light;
+    for (i = 0; i < 3; i++) {
+        float f = (light * 2.0f - 1.0f) * MEMF(0x229BB8 + 4 * i) + 1.0f;
+
+        MEMF(factors + 4 * i) = f < 0.0f ? 0.0f : f;
+    }
+}
+
+/* One object's lights. Original: thiscall (float target), `ret 4`, al = 1. */
+void sub_000864C0(void)
+{
+    const uint32_t lights = g_ecx, target = MEM32(MEM32(lights) + 0x20);
+    uint32_t sp;
+
+    MEMF(lights + 8) = MEMF(g_esp + 4);
+    light_ease(lights + 4, MEMF(g_esp + 4), lights + 0xC);
+    sp = g_esp;
+    PUSH32(g_esp, 0x00086589u);
+#define eax g_eax                       /* the macro's name for it */
+    RECOMP_ICALL_SAFE_AT(target, sp, 0x00086586u);
+#undef eax
+    g_eax = (g_eax & ~0xFFu) | 1;
+    g_esp += 8;                         /* `ret 4` */
+}
+
+/* The world's lights. Original: cdecl (float target), plain `ret`, al = 1. */
+void sub_000A3300(void);
+
+void sub_000868B0(void)
+{
+    MEMF(0x229B7C) = MEMF(g_esp + 4);
+    light_ease(0x229B78, MEMF(g_esp + 4), 0x229B80);
+    PUSH32(g_esp, 0x00086987u);
+    sub_000A3300();
+    g_eax = (g_eax & ~0xFFu) | 1;
+    g_esp += 4;                         /* `ret` */
+}
+
+/* Draws each particle system in a list, and with it moves it on: the two
+ * kinds that keep their own time (sub_000AAAE0 ages its particles,
+ * sub_000ACFF0 emits so many a second) add the constant 1/60 at 0x20AA50 for
+ * each frame, so at 240 fps they ran four times too fast. While they draw, the
+ * constant is this frame's length. Its other readers convert units in
+ * scripts, which do not run here. */
+static void draw_particles(uint32_t list, void (*draw)(void), uint32_t ret, uint32_t enabled)
+{
+    void sub_000B9290(void);            /* the list's next item: thiscall (key *) */
+    const float sixtieth = MEMF(0x20AA50);
+
+    if (!list)
+        return;
+    MEMF(0x20AA50) = sixtieth * frame_steps();
+    MEM32(list + 0xC) = 0xFFFFFFFFu;    /* from the start */
+    MEM32(list + 0x10) = 0;
+    for (;;) {
+        g_ecx = list;
+        PUSH32(g_esp, 0);
+        PUSH32(g_esp, ret);
+        sub_000B9290();
+        if (!g_eax)
+            break;
+        if (enabled && !MEM8(g_eax + enabled))
+            continue;
+        g_ecx = g_eax;
+        PUSH32(g_esp, ret);
+        draw();
+    }
+    MEMF(0x20AA50) = sixtieth;
+}
+
+/* Original: thiscall, no arguments, plain `ret`. */
+void sub_0008ABB0(void);
+
+void sub_0008BE50(void)
+{
+    draw_particles(MEM32(g_ecx + 4), sub_0008ABB0, 0x0008BE79u, 0);
+    g_esp += 4;                         /* `ret` */
+}
+
+/* Original: cdecl, no arguments, plain `ret`. */
+void sub_0009C460(void);
+
+void sub_0009DD30(void)
+{
+    draw_particles(MEM32(0x2B342C), sub_0009C460, 0x0009DD71u, 0x1A8);
+    g_esp += 4;                         /* `ret` */
 }
 
 /* The screen's aspect and the camera's field of view, as the engine hands

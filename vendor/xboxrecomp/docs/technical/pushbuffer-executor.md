@@ -221,10 +221,67 @@ of the code here:
   from the projected, mirrored one. Decide culling per triangle from the
   projected screen positions and draw with the rasteriser's culling off.
 
-Not passed on yet: the register-combiner state, and texture stages 1–3 (a back
-end sees stage 0 and the diffuse colour), so effects that need a second stage
-or a combiner program only appear on the CPU rasteriser. Extend `Nv2aBatch`
-when it matters rather than adding callbacks.
+A batch also carries the register-combiner state (`Nv2aBatch.combiner`) and all
+four texture stages, so a back end can run the pixel stage as the title set it
+up, or draw stage 0 times the diffuse colour and no more.
+
+### Batches before the transform
+
+The transform is most of a busy frame's CPU time. A back end that draws on a GPU
+can do it there: with `draw_raw` set, each batch a vertex program or the
+fixed-function unit would transform is offered as an `Nv2aRawBatch` first.
+
+| Part | What it is | Its serial |
+|---|---|---|
+| `vertices`, `stride`, `attr`, `indices` | the title's own array, one interleaved stream, or the vertices it wrote into the pushbuffer, and its indices (none for `DRAW_ARRAYS`); quads come as triangles | `layout_serial` (stride and attributes) |
+| `vs`, `vs_hash` | which vertex shader: the program's instructions, or the fixed-function setup | `vs_serial` |
+| `head`, `constants`, `current` | that shader's uniforms | `constants_serial` |
+| `surface`, `pixel` | what `draw` gets, less the vertices | `pixel_serial` |
+
+An unchanged serial means nothing in that part changed since the last offer. A
+back end that returns 1 has drawn the batch. After 0 the executor transforms it
+and calls `draw`, so a back end may decline at any time: while a shader
+compiles, for one. Never offered: screen-space batches, arrays in separate
+streams or past the end of guest memory, and any batch when one of the switches
+that look at the CPU's transform is set (`RECOMP_VSH_TRACE`,
+`RECOMP_FFP_TRACE`, ...).
+
+`nv2a_vs_glsl()` writes the shader for a key as GLSL 3.30: a function that turns
+the title's attributes into surface pixels, the clip-space w, both colours, fog
+and four sets of coordinates. The back end's own `main()` around it owes the
+batch what the CPU path does after the transform:
+
+- **The near plane.** The CPU path clips triangles at depth `Nv2aVsHead.aa[2]`;
+  a shader writes `gl_ClipDistance` for the same plane, with depth clamping on.
+- **The same numbers.** A title draws decals over walls and repeats passes with
+  a depth test that expects equal depths, and one of the two may be transformed
+  here and the other there. The generated code does the interpreter's operations
+  in its order and divides exactly where `GL_ARB_gpu_shader5` gives it `fma`
+  (plain GLSL division is allowed to be, and on NVIDIA is, a unit in the last
+  place off). Turn its position into clip space with the same `precise`
+  expressions as the shader that takes `draw`'s vertices.
+
+`tests/nv2a_vs_glsl` runs random fixed-function states and vertex programs both
+ways and compares every vertex to the last bit. It needs an OpenGL 3.3 context
+and is skipped without one. `tests/nv2a_ffp_backend` (`nv2a-raw-batch`) checks
+what is offered and the serials, with no GPU.
+
+## Capture and Replay
+
+`RECOMP_PB_CAPTURE=<dir>` writes a frame to `<dir>/frame_<flip>.pbc` at the first
+flip after `<dir>/go` appears (`RECOMP_PB_CAPTURE_FRAMES` for more than one): the
+GPU state at its start as the methods that rebuild it, the contiguous window, and
+for each walk of the pushbuffer its two ends and the pages the title changed
+since the walk before. `nv2a_pb_replay_open` and `nv2a_pb_replay_pass`
+(`nv2a_pb_capture.h`) put the memory back and run the same walks through the real
+walker, executor and back end, with no title behind them: the same frame every
+time, in seconds, for timing a change or comparing its picture with the build
+before. The project's host needs a way in (map memory, register the back end,
+call the two). Only the default walk is captured, not `RECOMP_PB_WALK=dma`.
+
+A capture holds the title's textures, meshes and vertex programs: it is game
+content, never to be committed or shared. `tests/nv2a_pb_capture` checks the
+round trip with a made-up title.
 
 ## Switches
 
@@ -234,6 +291,8 @@ when it matters rather than adding callbacks.
 | `RECOMP_PB_EXEC` | execute it |
 | `RECOMP_PB_WALK=dma` | walk the pushbuffer like the DMA engine (JUMPs, wraps, GET per command, the `0x0310` latch) instead of scanning each submitted segment; see [The DMA Walk Is Opt-In](#the-dma-walk-is-opt-in) |
 | `RECOMP_PB_EXEC_VERBOSE` | per-batch trace |
+| `RECOMP_PB_RAW=0` | offer a back end no batches before the transform (`draw_raw`) |
+| `RECOMP_PB_CAPTURE=<dir>` | write a frame for replay when `<dir>/go` appears; see [Capture and Replay](#capture-and-replay) |
 | `RECOMP_FFP_TRACE` | composite matrix and sample vertices of the first fixed-function batches |
 | `RECOMP_TEX_BILINEAR` | the CPU rasteriser blends the four nearest texels of every textured pixel instead of taking the nearest one, whatever `SET_TEXTURE_FILTER` asked for. All three sampling paths: pixel-position batches, the perspective path and the register-combiner stages. Off by default: nearest texel. No mip levels, so a minified texture is not blurred by level. A GPU back end has its own filtering and is not affected |
 | `RECOMP_TEX_ANISO` | `8` or `16`: anisotropic filtering on the CPU rasteriser, implies `RECOMP_TEX_BILINEAR`. Up to that many bilinear taps along the longer of a pixel's two texel gradients, so a floor or wall seen at a slant averages along its stretched axis instead of aliasing. Any other value leaves it off. Gradients are exact per triangle for pixel-position batches and taken one pixel over on the perspective path, which costs two more texture-coordinate evaluations per pixel, so it is slower. No mip levels. Off by default |

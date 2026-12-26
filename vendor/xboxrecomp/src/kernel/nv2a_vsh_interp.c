@@ -43,6 +43,8 @@ static int      s_const_trace = -1;      /* RECOMP_VSH_DUMP: constant traffic */
 /* Changes whenever the program memory or the start slot does, so the decoded
  * copy below knows when to decode again. */
 static uint32_t s_program_revision;
+/* Changes whenever a constant's value does. */
+static uint32_t s_const_revision;
 
 static int vsh_dump_enabled(void)
 {
@@ -66,7 +68,7 @@ void nv2a_vsh_set_load_slot(uint32_t slot)
 
 void nv2a_vsh_program_word(uint32_t word)
 {
-    if (s_load_slot < NV2A_VSH_SLOTS) {
+    if (s_load_slot < NV2A_VSH_SLOTS && s_program[s_load_slot][s_load_word] != word) {
         s_program[s_load_slot][s_load_word] = word;
         s_program_revision++;
     }
@@ -96,7 +98,7 @@ void nv2a_vsh_set_constant_load(uint32_t index)
 void nv2a_vsh_constant_word(uint32_t word)
 {
     if (s_const_load < NV2A_VSH_CONSTANTS)
-        memcpy(&s_const[s_const_load][s_const_word], &word, 4);
+        nv2a_vsh_constant_component(s_const_load, s_const_word, word);
     else if (vsh_dump_enabled()) {
         static int warned;
         if (warned++ < 8)
@@ -117,10 +119,31 @@ void nv2a_vsh_constant_word(uint32_t word)
     }
 }
 
+void nv2a_vsh_constant_words(const uint32_t *w, uint32_t n)
+{
+    uint32_t at = s_const_load * 4 + s_const_word;
+
+    if (vsh_dump_enabled() || s_const_load >= NV2A_VSH_CONSTANTS
+            || n > NV2A_VSH_CONSTANTS * 4 - at) {
+        while (n--)
+            nv2a_vsh_constant_word(*w++);
+        return;
+    }
+    if (memcmp(&s_const[0][0] + at, w, n * 4) != 0) {
+        memcpy(&s_const[0][0] + at, w, n * 4);
+        s_const_revision++;
+    }
+    at += n;
+    s_const_load = at / 4;
+    s_const_word = at % 4;
+}
+
 void nv2a_vsh_set_constant(uint32_t index, const float v[4])
 {
-    if (index < NV2A_VSH_CONSTANTS)
+    if (index < NV2A_VSH_CONSTANTS) {
         memcpy(s_const[index], v, sizeof s_const[index]);
+        s_const_revision++;
+    }
 }
 
 void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4])
@@ -130,6 +153,17 @@ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4])
         s_program_revision++;
     }
 }
+
+/* ---- what is loaded, for a capture or a back end ------------------------- */
+
+const uint32_t (*nv2a_vsh_program_memory(void))[4] { return (const uint32_t (*)[4])s_program; }
+const float (*nv2a_vsh_constant_memory(void))[4] { return (const float (*)[4])s_const; }
+uint32_t nv2a_vsh_start_slot(void) { return s_start_slot; }
+uint32_t nv2a_vsh_load_slot(void) { return s_load_slot; }
+uint32_t nv2a_vsh_constant_load(void) { return s_const_load; }
+uint32_t nv2a_vsh_program_serial(void) { return s_program_revision; }
+uint32_t nv2a_vsh_constants_serial(void) { return s_const_revision; }
+int nv2a_vsh_writes_constants(void) { return s_cxt_write != 0; }
 
 /* ---- disassembly (RECOMP_VSH_DUMP) --------------------------------------- */
 
@@ -203,8 +237,14 @@ const float *nv2a_vsh_constant(uint32_t index)
 
 void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
 {
-    if (index < NV2A_VSH_CONSTANTS && comp < 4)
-        memcpy(&s_const[index][comp], &word, 4);
+    if (index < NV2A_VSH_CONSTANTS && comp < 4) {
+        uint32_t old;
+        memcpy(&old, &s_const[index][comp], 4);
+        if (old != word) {
+            memcpy(&s_const[index][comp], &word, 4);
+            s_const_revision++;
+        }
+    }
 }
 
 /* ---- execution ----------------------------------------------------------- */
@@ -569,8 +609,10 @@ static int vsh_run_decoded(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *ou
         if (d->omask) {
             const vec4 *src = d->from_ilu ? &ires : &mres;
             if (!d->to_o) {                               /* to c[] */
-                if (s_cxt_write && d->oaddr < NV2A_VSH_CONSTANTS)
+                if (s_cxt_write && d->oaddr < NV2A_VSH_CONSTANTS) {
                     write_masked(s_const[d->oaddr], src, d->omask);
+                    s_const_revision++;
+                }
             } else if (d->oaddr == 0) {
                 write_masked(regs[12].v, src, d->omask);
             } else if (d->oaddr < 13) {
@@ -696,8 +738,10 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
         if (omask) {
             const vec4 *src = field(ins, 3, 2, 1) ? &ires : &mres;
             if (!field(ins, 3, 11, 1)) {                  /* to c[] */
-                if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS)
+                if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS) {
                     write_masked(s_const[oaddr], src, omask);
+                    s_const_revision++;
+                }
             } else if (oaddr == 0) {
                 write_masked(opos.v, src, omask);
             } else if (oaddr < 13) {

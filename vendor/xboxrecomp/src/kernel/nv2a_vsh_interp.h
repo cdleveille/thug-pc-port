@@ -42,7 +42,23 @@ void nv2a_vsh_program_word(uint32_t word);            /* _PROGRAM(i)        */
 void nv2a_vsh_set_start_slot(uint32_t slot);          /* _PROGRAM_START     */
 void nv2a_vsh_set_constant_load(uint32_t index);      /* _CONSTANT_LOAD     */
 void nv2a_vsh_constant_word(uint32_t word);           /* _CONSTANT(i)       */
+/* The same for n words in a row. */
+void nv2a_vsh_constant_words(const uint32_t *w, uint32_t n);
 void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
+
+/* What is loaded: all of program memory and the constant file, and where the
+ * next words of each would go. */
+const uint32_t (*nv2a_vsh_program_memory(void))[4];
+const float    (*nv2a_vsh_constant_memory(void))[4];
+uint32_t nv2a_vsh_start_slot(void);
+uint32_t nv2a_vsh_load_slot(void);
+uint32_t nv2a_vsh_constant_load(void);
+/* Serials that move when the program (its words or its start) or a constant
+ * changes value, and stay put when a title sends what is already there; and
+ * whether SET_TRANSFORM_PROGRAM_CXT_WRITE_EN lets programs write c[]. */
+uint32_t nv2a_vsh_program_serial(void);
+uint32_t nv2a_vsh_constants_serial(void);
+int nv2a_vsh_writes_constants(void);
 
 /* Run the program from the start slot on one vertex. Inputs are the ten
  * attribute values as floats. Returns 0 if there is no program to run (no

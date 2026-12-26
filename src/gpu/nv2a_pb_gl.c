@@ -52,6 +52,8 @@
 
 #include "nv2a_backend.h"
 #include "nv2a_pb_gl.h"
+#include "gl_programs.h"           /* [thug] the shaders */
+#include "gl_thread.h"             /* [thug] GL calls on a thread of their own */
 #include "host/host_sleep.h"       /* [thug] the frame cap's sleep */
 #include "host/launch.h"           /* [thug] the state folder, for captures */
 #include "host/window_icon.h"
@@ -97,9 +99,9 @@ static uint32_t      s_res_packed;    /* rendered size of the presented frame */
 static float         s_aniso = 1.0f;  /* THUG_ANISO: max anisotropy (default 16) */
 static float         s_aniso_max = 1.0f;  /* what the driver allows */
 /* [thug] Multisampling: the sample count new targets get (1 = off), what the
- * driver allows, and whether the fragment shader can write its own coverage
- * (smooth alpha-tested edges; GL_ARB_sample_shading's gl_SampleMask). */
-static int           s_msaa = 1, s_msaa_max = 1, s_sample_mask_ok;
+ * driver allows. (Whether the fragment shader can write its own coverage, for
+ * smooth alpha-tested edges, is gl_programs.h's g_pb_sample_mask.) */
+static int           s_msaa = 1, s_msaa_max = 1;
 static volatile int  s_req_msaa = -1;
 static int           s_a2c_on;        /* the bound state takes coverage from alpha */
 static uint32_t      s_resolves;      /* THUG_GL_STATS: resolves since the last line */
@@ -165,470 +167,19 @@ static void bind_unit(uint32_t unit, GLuint tex, GLuint smp)
     }
 }
 
-static GLuint s_prog;
-static GLint  u_texscale;          /* [thug] per-stage coordinate scale */
-static GLint  u_surf, u_origin, u_incz, u_tex, u_tex1, u_tex2, u_tex3,
-              u_alphatest, u_alphafunc, u_alpharef, u_textured, u_alphaone, u_a2c;
-/* The register combiners, as uniforms: uRcCin/uRcAin hold the ICW bytes, the
- * two output registers and their flag halves, and the factors. The GLSL below
- * is nv2a_combiner.c's nv2a_rc_eval written for a fragment shader -- the same
- * arithmetic on the same registers, because "diffuse times stage 0" is a
- * different function (it paints opaque black where a combiner takes its
- * colour from the alpha channel, which is every menu's text). */static GLint  u_rc_on, u_rc_stages, u_rc_muxalpha, u_rc_stpar, u_rc_cin,
-              u_rc_ain, u_rc_cout, u_rc_flags, u_rc_c0, u_rc_c1, u_rc_final,
-              u_rc_fc0, u_rc_fc1, u_rc_fog, u_rc_clip, u_flat,
-              u_rc_bump, u_rc_bump_so;
 static GLuint s_white;              /* 1x1 white: an unbound stage's texel */
 
-static const char *k_vs =
-    "#version 330 core\n"
-    "layout(location=0) in vec4 aPos;\n"      /* x, y, z, 1/w */
-    "layout(location=1) in uvec2 aCol;\n"     /* diffuse, specular */
-    "layout(location=2) in vec4 aSt0;\n"      /* stage 0: s, t, q, - */
-    "layout(location=3) in vec4 aSt1;\n"
-    "layout(location=4) in vec4 aSt2;\n"
-    "layout(location=5) in vec4 aSt3;\n"
-    "layout(location=6) in float aFog;\n"     /* interpolated fog factor */
-    "uniform vec2 uSurf;\n"
-    "uniform vec2 uOrigin;\n"
-    "uniform float uInvZ;\n"
-    "uniform int uDepthViaW;\n"
-    /* [thug] Every attribute times 1/w, and 1/w itself: the fragment shader
-     * divides them back (perspective-correct, as GL would with w). */
-    "out vec4 pColor;\n"
-    "out vec4 pSpec;\n"
-    "out vec4 pSt0;\n"
-    "out vec4 pSt1;\n"
-    "out vec4 pSt2;\n"
-    "out vec4 pSt3;\n"
-    "out float pFog;\n"
-    "out float pRhw;\n"
-    "vec4 uncol(uint c) {\n"
-    "    return vec4(float((c >> 16u) & 255u), float((c >> 8u) & 255u),\n"
-    "                float(c & 255u), float((c >> 24u) & 255u)) / 255.0;\n"
-    "}\n"
-    "void main() {\n"
-    "    float rhw = (aPos.w != 0.0) ? aPos.w : 1.0;\n"
-    "    float w = 1.0 / rhw;\n"
-    /* [thug] No y flip: a target stores surface row 0 in GL row 0, so a
-     * render target bound as a texture lines up with textures decoded from
-     * guest memory (row 0 first), and only the present flips. uSurf is the
-     * surface's *logical* size, so rendering at any internal resolution is
-     * just a bigger target and viewport. */
-    "    vec2 ndc = vec2((aPos.x - uOrigin.x) / uSurf.x * 2.0 - 1.0,\n"
-    "                    (aPos.y - uOrigin.y) / uSurf.y * 2.0 - 1.0);\n"
-    "    float z = clamp(aPos.z * uInvZ, 0.0, 1.0);\n"
-    /* [thug] Depth goes to NDC as 2z - 1, so window depth is the title's z
-     * itself: the whole buffer's precision, the same units the clears use,
-     * and a polygon-offset unit that is one of the title's (z alone used
-     * only half the range and doubled the bias).
-     * The position goes out with w = 1, so that depth arrives exactly: the
-     * NV2A's z is already in screen space, and carried as (2z - 1) * w it
-     * came back from GL's divide by w and viewport transform a unit or two
-     * off. Far away (THUG's distant buildings sit in the last 0.02% of the
-     * range) that is as much as the depth bias the title gives its decals,
-     * which then lost to the wall behind them in some frames and not others:
-     * boarded windows and trim on the factory across New Jersey's river
-     * flickered. The varyings keep their perspective correction by hand:
-     * each is sent times 1/w, with 1/w, and divided back per fragment, which
-     * is what GL's own perspective-correct interpolation computes.
-     * THUG_GL_DEPTH_VIA_W=1 carries w in the position as before (A/B). */
-    "    float k = 1.0;\n"
-    "    if (uDepthViaW != 0) {\n"
-    "        gl_Position = vec4(ndc * w, (z * 2.0 - 1.0) * w, w);\n"
-    "    } else {\n"
-    "        gl_Position = vec4(ndc, z * 2.0 - 1.0, 1.0);\n"
-    "        k = rhw;\n"
-    "    }\n"
-    "    pColor = uncol(aCol.x) * k;\n"
-    "    pSpec  = uncol(aCol.y) * k;\n"
-    "    pSt0 = aSt0 * k; pSt1 = aSt1 * k; pSt2 = aSt2 * k; pSt3 = aSt3 * k;\n"
-    "    pFog = aFog * k;\n"
-    "    pRhw = k;\n"
-    "}\n";
-
-/* The combiner, and the alpha test that reads its result. Register numbers,
- * input mappings and the final combiner are nv2a_combiner.h's. */
-static const char *k_fs =
-    "#version 330 core\n"
-    "in vec4 pColor;\n"
-    "in vec4 pSpec;\n"
-    "in vec4 pSt0;\n"
-    "in vec4 pSt1;\n"
-    "in vec4 pSt2;\n"
-    "in vec4 pSt3;\n"
-    "in float pFog;\n"
-    "in float pRhw;\n"
-    /* [thug] The varyings, perspective-corrected (k_vs): set first in main. */
-    "vec4 vColor;\n"
-    "vec4 vSpec;\n"
-    "vec4 vSt0;\n"
-    "vec4 vSt1;\n"
-    "vec4 vSt2;\n"
-    "vec4 vSt3;\n"
-    "float vFog;\n"
-    "uniform sampler2D uTex;\n"        /* stage 0 */
-    "uniform sampler2D uTex1;\n"
-    "uniform sampler2D uTex2;\n"
-    "uniform sampler2D uTex3;\n"
-    /* [thug] Per stage: 1/size for a linear (pitch) texture, whose coordinates
-     * the NV2A takes in texels; 1 for a swizzled one (normalised). Logical
-     * size, so a render target sampled at a higher internal resolution reads
-     * the same place. */
-    "uniform vec2 uTexScale[4];\n"
-    "uniform int uTextured;\n"
-    "uniform int uAlphaTest;\n"
-    "uniform int uAlphaFunc;\n"
-    "uniform float uAlphaRef;\n"
-    "uniform int uRcOn;\n"
-    "uniform int uRcStages;\n"
-    "uniform int uRcMuxAlpha;\n"
-    "uniform uint uRcStPar;\n"
-    "uniform uvec4 uRcClip[8];\n"
-    "uniform vec4 uRcBump[4];\n"       /* per stage: m00, m01, m10, m11 */
-    "uniform vec2 uRcBumpSO[4];\n"     /* per stage: scale, offset */
-    "uniform uvec4 uRcCin[8];\n"
-    "uniform uvec4 uRcAin[8];\n"
-    "uniform uvec2 uRcCout[8];\n"
-    "uniform uvec2 uRcFlags[8];\n"
-    "uniform vec4 uRcC0[8];\n"
-    "uniform vec4 uRcC1[8];\n"
-    "uniform uvec2 uRcFinal;\n"
-    "uniform vec4 uRcFC0;\n"
-    "uniform vec4 uRcFC1;\n"
-    "uniform vec4 uRcFog;\n"
-    "uniform int uFlat;\n"
-    "uniform int uAlphaOne;\n"
-    /* [thug] Samples per pixel when an alpha-tested draw should cover the
-     * fraction of them its alpha says (multisampled, not blended), else 0. */
-    "uniform int uA2C;\n"
-    "out vec4 frag;\n"
-    /* PS_INPUTMAPPING (nv2a_combiner.c map_in). */
-    "float rc_in(float x, uint byte) {\n"
-    "    float p = max(x, 0.0);\n"
-    "    switch ((byte >> 5) & 7u) {\n"
-    "    case 0u: return p;\n"
-    "    case 1u: return 1.0 - clamp(x, 0.0, 1.0);\n"
-    "    case 2u: return 2.0 * p - 1.0;\n"
-    "    case 3u: return -2.0 * p + 1.0;\n"
-    "    case 4u: return p - 0.5;\n"
-    "    case 5u: return -p + 0.5;\n"
-    "    case 6u: return x;\n"
-    "    default: return -x;\n"
-    "    }\n"
-    "}\n"
-    "float rc_out(float x, uint m) {\n"
-    "    if (m == 0x08u) return x - 0.5;\n"
-    "    if (m == 0x10u) return x * 2.0;\n"
-    "    if (m == 0x18u) return (x - 0.5) * 2.0;\n"
-    "    if (m == 0x20u) return x * 4.0;\n"
-    "    if (m == 0x30u) return x * 0.5;\n"
-    "    return x;\n"
-    "}\n"
-    "vec3 rc_rgb(vec4 R[16], uint byte) {\n"
-    "    vec4 r = R[byte & 0xFu];\n"
-    "    vec3 s = ((byte & 0x10u) != 0u) ? r.aaa : r.rgb;\n"
-    "    return vec3(rc_in(s.x, byte), rc_in(s.y, byte), rc_in(s.z, byte));\n"
-    "}\n"
-    "float rc_a(vec4 R[16], uint byte) {\n"
-    "    vec4 r = R[byte & 0xFu];\n"
-    "    return rc_in(((byte & 0x10u) != 0u) ? r.a : r.b, byte);\n"
-    "}\n"
-    /* One stage result, by its SHADER_STAGE_PROGRAM mode, and the same table
-     * the CPU rasteriser's rc_stage_fetch() works from (nv2a_pb_exec.c):
-     * 0 none, 1/2 a projected 2D sample, 3 a cubemap, 4 the coordinate
-     * itself, 5 a clip plane, everything else the bump-env and dot-product
-     * modes, which read zero until something depends on one.
-     *
-     * The clip-plane stage does not shade: it kills the pixel, which is why
-     * this can discard from inside a function. A batch using one of these
-     * modes used to be refused outright -- uRcOn stayed 0 and the whole
-     * batch fell back to "diffuse times stage 0" -- and the title's player
-     * model and bamboo are exactly such batches: they came out black, and
-     * RECOMP_GL_FLAT showed every one of their triangles arriving and passing
-     * every raster gate. Matching the CPU table here is what paints them. */
-    /* xemu psh.c's sign3(): an unsigned channel read as a signed bump value. */
-    "float sign3(float x) {\n"
-    "    float v = x * 255.0;\n"
-    "    return v >= 128.0 ? (v - 256.0) / 127.0 : v / 127.0;\n"
-    "}\n"
-    "vec2 rc_bump_dir(uint st, vec4 cin) {\n"
-    "    vec2 d = vec2(sign3(cin.b), sign3(cin.g));\n"
-    "    vec4 m = uRcBump[st];\n"
-    "    return mat2(m.x, m.z, m.y, m.w) * d;\n"
-    "}\n"
-    "vec4 rc_stage(uint st, uint mode, vec4 c, sampler2D tx, vec4 cin) {\n"
-    "    if (mode == 0u) return vec4(0.0, 0.0, 0.0, 1.0);\n"
-    "    if (mode == 4u) return clamp(c, 0.0, 1.0);\n"
-    "    if (mode == 5u) {\n"
-    "        for (int j = 0; j < 4; j++) {\n"
-    "            bool ge = uRcClip[st][j] != 0u;\n"
-    "            if (ge ? c[j] >= 0.0 : c[j] < 0.0) discard;\n"
-    "        }\n"
-    "        return vec4(0.0);\n"
-    "    }\n"
-    /* [thug] The bump offset is in the coordinate's own units -- texels for
-     * a linear texture -- so it is added before uTexScale normalises them,
-     * as on the NV2A (and xemu's psh.c: texScale * (pT + dsdt)). Added after,
-     * an offset of a few texels became several whole textures: THUG's water
-     * and rain screen effects (a linear copy of the frame, refracted through
-     * a ripple map) drew repeated strips of the screen. */
-    "    if (mode == 6u) {\n"            /* BUMPENVMAP */
-    "        float q = (c.w != 0.0) ? c.w : 1.0;\n"
-    "        return texture(tx, (c.xy / q + rc_bump_dir(st, cin)) * uTexScale[st]);\n"
-    "    }\n"
-    "    if (mode == 7u) {\n"            /* BUMPENVMAP_LUMINANCE */
-    "        float q = (c.w != 0.0) ? c.w : 1.0;\n"
-    "        float lum = sign3(cin.r) * 0.5 + 0.5;\n"
-    "        vec4 t = texture(tx, (c.xy / q + rc_bump_dir(st, cin)) * uTexScale[st]);\n"
-    "        return t * (uRcBumpSO[st].x * lum + uRcBumpSO[st].y);\n"
-    "    }\n"
-    "    if (mode >= 8u) return vec4(0.0);\n"
-    "    float q = (c.w != 0.0) ? c.w : 1.0;\n"
-    "    return texture(tx, c.xy * uTexScale[st] / q);\n"
-    "}\n"
-    "vec4 rc_eval(vec4 t0, vec4 t1, vec4 t2, vec4 t3) {\n"
-    "    vec4 R[16];\n"
-    "    for (int i = 0; i < 16; i++) R[i] = vec4(0.0);\n"
-    "    R[3] = vec4(uRcFog.rgb, vFog);\n"
-    "    R[4] = vColor;\n"
-    "    R[5] = vSpec;\n"
-    "    R[8] = t0; R[9] = t1; R[10] = t2; R[11] = t3;\n"
-    "    R[12] = vec4(0.0, 0.0, 0.0, ((uRcStPar & 0x1Fu) != 0u) ? t0.a : 1.0);\n"
-    "    for (int s = 0; s < uRcStages; s++) {\n"
-    "        uint fl = uRcFlags[s].x, afl = uRcFlags[s].y;\n"
-    "        vec3 A, B, C, D, ab, cd, ms;\n"
-    "        float aA, aB, aC, aD, aab, acd, ams;\n"
-    "        bool mux = uRcMuxAlpha != 0 ? (R[12].a >= 0.5)\n"
-        "                                   : ((int(R[12].a * 255.0) & 1) != 0);\n"
-    "        R[1] = uRcC0[s];\n"
-    "        R[2] = uRcC1[s];\n"
-    "        A = rc_rgb(R, uRcCin[s].x); B = rc_rgb(R, uRcCin[s].y);\n"
-    "        C = rc_rgb(R, uRcCin[s].z); D = rc_rgb(R, uRcCin[s].w);\n"
-    "        aA = rc_a(R, uRcAin[s].x); aB = rc_a(R, uRcAin[s].y);\n"
-    "        aC = rc_a(R, uRcAin[s].z); aD = rc_a(R, uRcAin[s].w);\n"
-    "        for (int i = 0; i < 3; i++) {\n"
-    "            float dab = dot(A, B), dcd = dot(C, D);\n"
-    "            float pab = ((fl & 2u) != 0u) ? dab : A[i] * B[i];\n"
-    "            float pcd = ((fl & 1u) != 0u) ? dcd : C[i] * D[i];\n"
-    "            float sum = ((fl & 4u) != 0u) ? (mux ? pcd : pab) : pab + pcd;\n"
-    "            ab[i] = clamp(rc_out(pab, fl & 0x38u), -1.0, 1.0);\n"
-    "            cd[i] = clamp(rc_out(pcd, fl & 0x38u), -1.0, 1.0);\n"
-    "            ms[i] = clamp(rc_out(sum, fl & 0x38u), -1.0, 1.0);\n"
-    "        }\n"
-    "        {\n"
-    "            float pab = aA * aB, pcd = aC * aD;\n"
-    "            float sum = ((afl & 4u) != 0u) ? (mux ? pcd : pab) : pab + pcd;\n"
-    "            aab = clamp(rc_out(pab, afl & 0x38u), -1.0, 1.0);\n"
-    "            acd = clamp(rc_out(pcd, afl & 0x38u), -1.0, 1.0);\n"
-    "            ams = clamp(rc_out(sum, afl & 0x38u), -1.0, 1.0);\n"
-    "        }\n"
-    "        {\n"
-    "            uint d = (uRcCout[s].x >> 4) & 0xFu;\n"
-    "            if (d != 0u)\n"
-    "                R[d] = vec4(ab, ((fl & 0x80u) != 0u) ? ab.z : R[d].a);\n"
-    "            d = uRcCout[s].x & 0xFu;\n"
-    "            if (d != 0u)\n"
-    "                R[d] = vec4(cd, ((fl & 0x40u) != 0u) ? cd.z : R[d].a);\n"
-    "            d = (uRcCout[s].x >> 8) & 0xFu;\n"
-    "            if (d != 0u)\n"
-    "                R[d] = vec4(ms, R[d].a);\n"
-    "            d = (uRcCout[s].y >> 4) & 0xFu;\n"
-    "            if (d != 0u) R[d].a = aab;\n"
-    "            d = uRcCout[s].y & 0xFu;\n"
-    "            if (d != 0u) R[d].a = acd;\n"
-    "            d = (uRcCout[s].y >> 8) & 0xFu;\n"
-    "            if (d != 0u) R[d].a = ams;\n"
-    "        }\n"
-    "        R[0] = vec4(0.0);\n"
-    "    }\n"
-    "    vec4 out4;\n"
-    "    if (uRcFinal.x != 0u || uRcFinal.y != 0u) {\n"
-    "        uint f1 = uRcFinal.y, fflags = f1 & 0xFFu;\n"
-    "        R[1] = uRcFC0;\n"
-    "        R[2] = uRcFC1;\n"
-    "        for (int i = 0; i < 3; i++) {\n"
-    "            float a = ((fflags & 0x40u) != 0u) ? 1.0 - R[5][i] : R[5][i];\n"
-    "            float b = ((fflags & 0x20u) != 0u) ? 1.0 - R[12][i] : R[12][i];\n"
-    "            R[14][i] = ((fflags & 0x80u) != 0u) ? clamp(a + b, 0.0, 1.0)\n"
-    "                                               : a + b;\n"
-    "        }\n"
-    "        R[14].a = 0.0;\n"
-    "        R[15] = vec4(rc_rgb(R, f1 >> 24) * rc_rgb(R, f1 >> 16), 0.0);\n"
-    "        vec3 A = rc_rgb(R, uRcFinal.x >> 24);\n"
-    "        vec3 B = rc_rgb(R, uRcFinal.x >> 16);\n"
-    "        vec3 C = rc_rgb(R, uRcFinal.x >> 8);\n"
-    "        vec3 D = rc_rgb(R, uRcFinal.x);\n"
-    "        out4 = vec4(D + C * (1.0 - A) + B * A, rc_a(R, f1 >> 8));\n"
-    "    } else {\n"
-    "        out4 = R[12];\n"
-    "    }\n"
-    "    return clamp(out4, 0.0, 1.0);\n"
-    "}\n"
-    "void main() {\n"
-    "    float iw = 1.0 / pRhw;\n"
-    "    vColor = pColor * iw; vSpec = pSpec * iw;\n"
-    "    vSt0 = pSt0 * iw; vSt1 = pSt1 * iw; vSt2 = pSt2 * iw; vSt3 = pSt3 * iw;\n"
-    "    vFog = pFog * iw;\n"
-    /* A shader that writes gl_SampleMask anywhere must write it on every
-     * path, or the coverage is undefined (NVIDIA: nothing drawn). */
-    "#ifdef HAVE_SAMPLE_MASK\n"
-    "    gl_SampleMask[0] = -1;\n"
-    "#endif\n"
-    "    if (uFlat == 1) { frag = vec4(1.0, 0.0, 1.0, 1.0); return; }\n"
-    "    vec4 c;\n"
-    "    if (uRcOn == 1) {\n"
-    "        vec4 t0 = rc_stage(0u, (uRcStPar >> 0) & 0x1Fu, vSt0, uTex,\n"
-    "                          vec4(0.0));\n"
-    "        vec4 t1 = rc_stage(1u, (uRcStPar >> 5) & 0x1Fu, vSt1, uTex1, t0);\n"
-    "        vec4 t2 = rc_stage(2u, (uRcStPar >> 10) & 0x1Fu, vSt2, uTex2, t1);\n"
-    "        vec4 t3 = rc_stage(3u, (uRcStPar >> 15) & 0x1Fu, vSt3, uTex3, t2);\n"
-    "        c = rc_eval(t0, t1, t2, t3);\n"
-    "    } else {\n"
-    "        c = vColor;\n"
-    "        if (uTextured == 1)\n"
-    "            c *= texture(uTex, vSt0.xy * uTexScale[0]);\n"
-    "    }\n"
-    /* RECOMP_GL_ALPHA_ONE: the ground is invisible in normal rendering yet
-     * survives FLAT's alpha test and NO_BLEND's, which is what a fragment
-     * alpha of ~0 looks like under SRC_ALPHA blending: it blends away to the
-     * backdrop. Forcing alpha to 1 here answers whether the combiner's alpha
-     * output is the gate -- colours are untouched, so a correct scene barely
-     * changes. */
-    "    if (uAlphaOne == 1) c.a = 1.0;\n"
-    "    if (uAlphaTest == 1) {\n"
-    "        float a = c.a;\n"
-    "        int f = uAlphaFunc;\n"
-    /* [thug] Alpha-tested edges under multisampling: the test's cut, put
-     * where it falls inside the pixel. (a - ref) over alpha's change across
-     * one pixel is how far the threshold is from this pixel's centre, so the
-     * covered fraction is that plus a half; the colour keeps its alpha. A
-     * hard cutout (fence, foliage, hair) then gets the same smooth edge as a
-     * polygon's, and keeps its shape. GREATER and GEQUAL only: the tests
-     * that keep the opaque side. */
-    "#ifdef HAVE_SAMPLE_MASK\n"
-    "        float w = fwidth(a);\n"   /* alpha flat across the pixel: no edge */
-    "        if (uA2C > 1 && (f == 0x204 || f == 0x206) && w > 1.0 / 1024.0) {\n"
-    "            float cov = clamp((a - uAlphaRef) / w + 0.5, 0.0, 1.0);\n"
-    "            int n = int(cov * float(uA2C) + 0.5);\n"
-    "            if (n <= 0) discard;\n"
-    "            gl_SampleMask[0] = (1 << n) - 1;\n"
-    "            frag = c;\n"
-    "            return;\n"
-    "        }\n"
-    "#endif\n"
-    "        bool pass = (f == 0x200) ? false :\n"
-    "                    (f == 0x201) ? a <  uAlphaRef :\n"
-    "                    (f == 0x202) ? a == uAlphaRef :\n"
-    "                    (f == 0x203) ? a <= uAlphaRef :\n"
-    "                    (f == 0x204) ? a >  uAlphaRef :\n"
-    "                    (f == 0x205) ? a != uAlphaRef :\n"
-    "                    (f == 0x206) ? a >= uAlphaRef : true;\n"
-    "        if (!pass) discard;\n"
-    "    }\n"
-    "    frag = c;\n"
-    "}\n";
-
-static GLuint compile(GLenum type, const char *src)
-{
-    GLuint s = glCreateShader(type);
-    GLint ok = 0;
-
-    glShaderSource(s, 1, &src, NULL);
-    glCompileShader(s);
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char log[2048];
-        glGetShaderInfoLog(s, sizeof log, NULL, log);
-        fprintf(stderr, "[PBGL] shader compile failed: %s\n", log);
-        glDeleteShader(s);
-        return 0;
-    }
-    return s;
-}
-
-static int program_build(void)
-{
-    GLuint vs = compile(GL_VERTEX_SHADER, k_vs), fs = 0;
-    GLint ok = 0;
-
-    /* [thug] With GL_ARB_sample_shading the fragment shader writes its own
-     * coverage (gl_SampleMask) for alpha-tested draws under multisampling:
-     * the extension goes in after the #version line. */
-    s_sample_mask_ok = GLAD_GL_ARB_sample_shading && !getenv("THUG_GL_NO_A2C");
-    if (s_sample_mask_ok) {
-        const char *nl = strchr(k_fs, '\n');
-        static const char ext[] = "#extension GL_ARB_sample_shading : require\n"
-                                  "#define HAVE_SAMPLE_MASK 1\n";
-        size_t head = (size_t)(nl - k_fs) + 1, n = strlen(k_fs);
-        char *src = (char *)malloc(n + sizeof ext);
-        if (src) {
-            memcpy(src, k_fs, head);
-            memcpy(src + head, ext, sizeof ext - 1);
-            memcpy(src + head + sizeof ext - 1, k_fs + head, n - head + 1);
-            fs = compile(GL_FRAGMENT_SHADER, src);
-            free(src);
-        }
-        if (!fs) {
-            fprintf(stderr, "[PBGL] alpha-tested edges will not be smoothed\n");
-            s_sample_mask_ok = 0;
-        }
-    }
-    if (!fs)
-        fs = compile(GL_FRAGMENT_SHADER, k_fs);
-    if (!vs || !fs)
-        return 0;
-    s_prog = glCreateProgram();
-    glAttachShader(s_prog, vs);
-    glAttachShader(s_prog, fs);
-    glLinkProgram(s_prog);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-    glGetProgramiv(s_prog, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[2048];
-        glGetProgramInfoLog(s_prog, sizeof log, NULL, log);
-        fprintf(stderr, "[PBGL] program link failed: %s\n", log);
-        return 0;
-    }
-    u_surf      = glGetUniformLocation(s_prog, "uSurf");
-    u_origin    = glGetUniformLocation(s_prog, "uOrigin");
-    u_incz      = glGetUniformLocation(s_prog, "uInvZ");
-    /* [thug] Set once: the program is bound for every draw from here on. */
-    glUseProgram(s_prog);
-    glUniform1i(glGetUniformLocation(s_prog, "uDepthViaW"),
-                getenv("THUG_GL_DEPTH_VIA_W") && *getenv("THUG_GL_DEPTH_VIA_W") != '0');
-    u_tex       = glGetUniformLocation(s_prog, "uTex");
-    u_tex1      = glGetUniformLocation(s_prog, "uTex1");
-    u_tex2      = glGetUniformLocation(s_prog, "uTex2");
-    u_tex3      = glGetUniformLocation(s_prog, "uTex3");
-    u_alphatest = glGetUniformLocation(s_prog, "uAlphaTest");
-    u_alphafunc = glGetUniformLocation(s_prog, "uAlphaFunc");
-    u_alpharef  = glGetUniformLocation(s_prog, "uAlphaRef");
-    u_textured  = glGetUniformLocation(s_prog, "uTextured");
-    u_rc_on      = glGetUniformLocation(s_prog, "uRcOn");
-    u_rc_stages  = glGetUniformLocation(s_prog, "uRcStages");
-    u_rc_muxalpha = glGetUniformLocation(s_prog, "uRcMuxAlpha");
-    u_rc_stpar   = glGetUniformLocation(s_prog, "uRcStPar");
-    u_rc_bump    = glGetUniformLocation(s_prog, "uRcBump");
-    u_rc_bump_so = glGetUniformLocation(s_prog, "uRcBumpSO");
-    u_rc_cin     = glGetUniformLocation(s_prog, "uRcCin");
-    u_rc_ain     = glGetUniformLocation(s_prog, "uRcAin");
-    u_rc_cout    = glGetUniformLocation(s_prog, "uRcCout");
-    u_rc_flags   = glGetUniformLocation(s_prog, "uRcFlags");
-    u_rc_c0      = glGetUniformLocation(s_prog, "uRcC0");
-    u_rc_c1      = glGetUniformLocation(s_prog, "uRcC1");
-    u_rc_final   = glGetUniformLocation(s_prog, "uRcFinal");
-    u_rc_fc0     = glGetUniformLocation(s_prog, "uRcFC0");
-    u_rc_fc1     = glGetUniformLocation(s_prog, "uRcFC1");
-    u_rc_clip    = glGetUniformLocation(s_prog, "uRcClip");
-    u_rc_fog     = glGetUniformLocation(s_prog, "uRcFog");
-    u_flat       = glGetUniformLocation(s_prog, "uFlat");
-    u_alphaone   = glGetUniformLocation(s_prog, "uAlphaOne");
-    u_a2c        = glGetUniformLocation(s_prog, "uA2C");
-    u_texscale   = glGetUniformLocation(s_prog, "uTexScale");
-    return 1;
-}
+/* [thug] What the shaders read: two uniform blocks filled here as the state
+ * comes in and sent, where they changed, just before a draw call (ub_sync).
+ * And the fragment shader made for that state (pb_pixel), 0 for the general
+ * one. */
+static int    s_pixel_now;
+static int    s_raw_waits;            /* the batch gl_draw gets next is one that
+                                       * gl_draw_raw only lacks a program for */
+static int    s_programs_left;        /* pb_programs_work left one to link */
+static UbDraw s_ub_draw;
+static UbRc   s_ub_rc;
+static uint32_t s_ub_sent;            /* bit UB_x: GL holds the block as it is here */
 
 /* The vertex the executor hands over, in the layout the vertex shader reads:
  * position and 1/w, the two colours, every stage's texture coordinate (s, t,
@@ -657,56 +208,103 @@ static uint8_t *s_vbo_ptr;
 static GLsync   s_seg_fence[VBO_SEGS];
 static int      s_vao_bound;          /* our VAO/VBO are bound (the overlay rebinds) */
 
-static void *vbo_reserve(size_t bytes)
+/* Room for `bytes` at s_vbo_head, and after them for every uniform block the
+ * draw may send (ub_sync), all in one segment: a segment's fence must come
+ * after every draw that reads from it. */
+#define UB_ROOM 8192u
+
+/* The segment after the head's, once the GPU is done with it. On the GL
+ * thread (glt_run). */
+static void vbo_next_segment(void *unused)
 {
     size_t seg = s_vbo_head / VBO_SEG_BYTES;
 
+    (void)unused;
+    if (s_seg_fence[seg])
+        glDeleteSync(s_seg_fence[seg]);
+    s_seg_fence[seg] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    seg = (seg + 1) % VBO_SEGS;
+    s_vbo_head = seg * VBO_SEG_BYTES;
+    if (s_seg_fence[seg]) {
+        glClientWaitSync(s_seg_fence[seg], GL_SYNC_FLUSH_COMMANDS_BIT,
+                         2000000000ull);
+        glDeleteSync(s_seg_fence[seg]);
+        s_seg_fence[seg] = 0;
+    }
+}
+
+static void *vbo_reserve(size_t bytes)
+{
+    bytes += UB_ROOM;
     if (bytes > VBO_SEG_BYTES)
         return NULL;
-    if (s_vbo_head + bytes > (seg + 1) * VBO_SEG_BYTES) {
-        if (s_seg_fence[seg])
-            glDeleteSync(s_seg_fence[seg]);
-        s_seg_fence[seg] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-        seg = (seg + 1) % VBO_SEGS;
-        s_vbo_head = seg * VBO_SEG_BYTES;
-        if (s_seg_fence[seg]) {
-            glClientWaitSync(s_seg_fence[seg], GL_SYNC_FLUSH_COMMANDS_BIT,
-                             2000000000ull);
-            glDeleteSync(s_seg_fence[seg]);
-            s_seg_fence[seg] = 0;
-        }
+    if (s_vbo_head % VBO_SEG_BYTES + bytes > VBO_SEG_BYTES) {
+        glt_run(vbo_next_segment, NULL);
+        s_ub_sent = 0;                /* the blocks in force are in the old one */
     }
     return s_vbo_ptr + s_vbo_head;
+}
+
+/* [thug] A uniform block's bytes (in two parts, as UB_XF has them) to GL:
+ * into the ring, bound where they landed, or without one into a buffer of the
+ * block's own. */
+static void ub_send(int which, const void *a, size_t an, const void *b, size_t bn)
+{
+    static size_t align;
+
+    if (!align) {
+        GLint v = 0;
+        glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &v);
+        align = v > 0 ? (size_t)v : 256;
+    }
+    if (s_vbo_ptr) {
+        size_t at = (s_vbo_head + align - 1) / align * align;
+        memcpy(s_vbo_ptr + at, a, an);
+        if (bn)
+            memcpy(s_vbo_ptr + at + an, b, bn);
+        glBindBufferRange(GL_UNIFORM_BUFFER, (GLuint)which, s_vbo, (GLintptr)at,
+                          (GLsizeiptr)(an + bn));
+        s_vbo_head = at + an + bn;
+    } else {
+        static GLuint own[UB_COUNT];
+        if (!own[which])
+            glGenBuffers(1, &own[which]);
+        glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)which, own[which]);
+        glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)(an + bn), NULL, GL_STREAM_DRAW);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, (GLsizeiptr)an, a);
+        if (bn)
+            glBufferSubData(GL_UNIFORM_BUFFER, (GLintptr)an, (GLsizeiptr)bn, b);
+    }
+    s_ub_sent |= 1u << which;
+}
+
+/* The pixel side's blocks, if GL does not have them as they are now. */
+static void ub_sync(void)
+{
+    static UbDraw sent;
+
+    if (!(s_ub_sent & (1u << UB_DRAW)) || memcmp(&sent, &s_ub_draw, sizeof sent) != 0) {
+        sent = s_ub_draw;
+        ub_send(UB_DRAW, &s_ub_draw, sizeof s_ub_draw, NULL, 0);
+    }
+    if (!(s_ub_sent & (1u << UB_RC)))
+        ub_send(UB_RC, &s_ub_rc, sizeof s_ub_rc, NULL, 0);
 }
 static GlVert *s_verts;               /* staging, grown to the largest batch */
 static GLint   s_draw_first;          /* [thug] this batch's first ring vertex */
 static size_t  s_verts_cap;
 
-/* The context was created on the main thread; every call below arrives on
- * the executor's poll thread, so each entry point makes it current there
- * first. A GL call with no context current is undefined behaviour, so a
- * failed MakeCurrent must skip the work, not fall through into GL. Failures
- * are reported once: the reason matters, the repetition does not. */
-static int gl_ready(void)
+/* The context was created on the main thread, and every entry point below is
+ * called on the executor's poll thread: the first makes the context current,
+ * on the GL thread (gl_thread.h) or, without one, there. A GL call with no
+ * context current is undefined behaviour, so a failed MakeCurrent must skip
+ * the work, not fall through into GL. Failures are reported once: the reason
+ * matters, the repetition does not. */
+static int take_context(void)
 {
     static int complained;
-    /* Per thread: the context is current here already. A draw is not the
-     * place to spend a driver round trip, and there are tens of them a
-     * frame; the executor's poll thread is the only one that ever gets
-     * here, so the flag stays true for the life of the run. */
-    static __thread int t_current;
 
-    if (t_current)
-        return 1;
     if (SDL_GL_MakeCurrent(s_win, s_ctx) == 0) {
-        /* The program stays current for the life of the context: nothing else
-         * draws, and every uniform below is set against it. */
-        glUseProgram(s_prog);
-        /* [thug] The four stage samplers are units 0-3, for good. */
-        glUniform1i(u_tex, 0);
-        glUniform1i(u_tex1, 1);
-        glUniform1i(u_tex2, 2);
-        glUniform1i(u_tex3, 3);
         /* [thug] The swap interval belongs to the context, on the thread
          * that swaps: adaptive vsync if the driver has it, else plain. */
         if (s_visible) {
@@ -715,7 +313,6 @@ static int gl_ready(void)
             else if (SDL_GL_SetSwapInterval(-1) != 0)
                 SDL_GL_SetSwapInterval(1);
         }
-        t_current = 1;
         return 1;
     }
     if (!complained) {
@@ -724,6 +321,23 @@ static int gl_ready(void)
         complained = 1;
     }
     return 0;
+}
+
+static int gl_ready(void)
+{
+    /* Per thread: done already. A draw is not the place to spend a driver
+     * round trip, and there are tens of them a frame; the executor's poll
+     * thread is the only one that ever gets here, so the flag stays true for
+     * the life of the run. Without the mapped ring too many calls would have
+     * to wait for a GL thread to be worth having one. */
+    static __thread int t_current;
+    static int asked;                 /* for the thread, once */
+
+    if (!t_current) {
+        t_current = (s_vbo_ptr && !asked && glt_start(take_context)) || take_context();
+        asked = 1;
+    }
+    return t_current;
 }
 
 /* ── Targets: one off-screen colour+depth pair per surface ──────────────── */
@@ -1118,6 +732,7 @@ static uint64_t s_tex_clock;
 /* Per-frame counters for THUG_GL_STATS. */
 static struct {
     uint32_t draws, tris, uploads, evictions, binds, aliases, switches, polyoff, a2c, resolves;
+    uint32_t raw;                     /* batches gl_draw_raw drew */
     uint64_t upload_texels, hash_bytes;
 } s_st;
 static int s_stats;
@@ -1389,6 +1004,36 @@ static size_t tex_bytes(const Nv2aTexture *t)
     return (size_t)t->width * t->height * tex_bpp(t->color);
 }
 
+#define HASH_K 0x100000001b3ULL
+
+/* n words of 8 bytes, `step` bytes apart, folded into h. Four running hashes
+ * side by side: with one, each multiply waits for the last, and that wait was
+ * the cost of the check (half a millisecond of a town's frame). Every step is
+ * a bijection of the word it takes in, so one changed word always shows. */
+static uint64_t hash_words(const uint8_t *p, size_t n, size_t step, uint64_t h)
+{
+    uint64_t a = h, b = ~h, c = h ^ 0x9E3779B97F4A7C15ULL, d = ~c;
+    uint64_t v0, v1, v2, v3;
+
+    for (; n >= 4; n -= 4, p += 4 * step) {
+        memcpy(&v0, p, 8);
+        memcpy(&v1, p + step, 8);
+        memcpy(&v2, p + 2 * step, 8);
+        memcpy(&v3, p + 3 * step, 8);
+        a = (a ^ v0) * HASH_K;
+        b = (b ^ v1) * HASH_K;
+        c = (c ^ v2) * HASH_K;
+        d = (d ^ v3) * HASH_K;
+    }
+    for (; n; n--, p += step) {
+        memcpy(&v0, p, 8);
+        a = (a ^ v0) * HASH_K;
+    }
+    a = (a ^ (b << 29 | b >> 35)) * HASH_K;
+    a = (a ^ (c << 31 | c >> 33)) * HASH_K;
+    return (a ^ (d << 37 | d >> 27)) * HASH_K;
+}
+
 /* FNV-1a over the texture's source bytes, so a texture rewritten in place
  * (a decoded video frame, a streamed mip, a re-filled palette) is uploaded
  * again. [thug] Up to 32 KB is hashed whole; above that, 4096 words spread
@@ -1399,7 +1044,7 @@ static uint64_t tex_source_hash(const Nv2aTexture *t)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     const uint8_t *p;
-    size_t len = tex_bytes(t), i, step;
+    size_t len = tex_bytes(t), step;
     uint64_t h = 0xcbf29ce484222325ULL, v;
 
     if (!len || len > (64u << 20))
@@ -1407,30 +1052,17 @@ static uint64_t tex_source_hash(const Nv2aTexture *t)
     s_st.hash_bytes += len <= 32768 ? len : 32768;
     p = mem + t->offset;
     if (len <= 32768) {
-        for (i = 0; i + 8 <= len; i += 8) {
-            memcpy(&v, p + i, 8);
-            h = (h ^ v) * 0x100000001b3ULL;
-        }
-        for (; i < len; i++)
-            h = (h ^ p[i]) * 0x100000001b3ULL;
+        h = hash_words(p, len / 8, 8, h);
+        for (p += len & ~(size_t)7, len &= 7; len; len--)
+            h = (h ^ *p++) * HASH_K;
     } else {
         step = (len / 4096) & ~(size_t)7;
-        if (step < 8)
-            step = 8;
-        for (i = 0; i + 8 <= len; i += step) {
-            memcpy(&v, p + i, 8);
-            h = (h ^ v) * 0x100000001b3ULL;
-        }
+        h = hash_words(p, (len - 8) / step + 1, step, h);
         memcpy(&v, p + len - 8, 8);
-        h = (h ^ v) * 0x100000001b3ULL;
+        h = (h ^ v) * HASH_K;
     }
-    if (t->color == 0x0B && t->palette) {
-        const uint8_t *pal = mem + t->palette;
-        for (i = 0; i < 1024; i += 8) {
-            memcpy(&v, pal + i, 8);
-            h = (h ^ v) * 0x100000001b3ULL;
-        }
-    }
+    if (t->color == 0x0B && t->palette)
+        h = hash_words(mem + t->palette, 128, 8, h);
     return h ? h : 1;
 }
 
@@ -1947,14 +1579,16 @@ static int stage_bind(uint32_t unit, const Nv2aTexture *t, uint32_t frame,
  * pre-transformed vertices (1/w exactly 1, which no projected vertex has) and
  * no depth writes -- at an internal scale that magnifies it. 4x past 2x
  * (1080p and above; widescreen 1080p is 3x across), else 2x. */
-static int ui_up_factor(const Nv2aBatch *b)
+static int ui_up_factor(const Nv2aBatch *b, int w_one)
 {
     uint32_t i, n;
     float sc;
 
     if (!s_ui_up || !b->textures[0] || b->state->depth_write)
         return 0;
-    n = b->count < 6 ? b->count : 6;
+    if (!b->vertices && !w_one)       /* a raw batch: the caller knows */
+        return 0;
+    n = !b->vertices ? 0 : b->count < 6 ? b->count : 6;
     for (i = 0; i < n; i++)
         if (b->vertices[i].rhw != 1.0f)
             return 0;
@@ -1981,9 +1615,8 @@ static uint32_t s_mode_hist[32];
  * three nibbles at a time, and the factors resolved per stage here so the
  * shader needs no decision about COMBINERCOUNT. */
 static Nv2aCombiner s_rc_last;        /* [thug] last uploaded combiner */
-static int s_u_rc_on = -1, s_u_textured = -1;
-static void set_rc_on(int v) { if (v != s_u_rc_on) { glUniform1i(u_rc_on, v); s_u_rc_on = v; } }
-static void set_textured(int v) { if (v != s_u_textured) { glUniform1i(u_textured, v); s_u_textured = v; } }
+static void set_rc_on(int v) { s_ub_draw.rc_on = v; }
+static void set_textured(int v) { s_ub_draw.textured = v; }
 static uint32_t s_rc_last_clip, s_rc_last_fog;
 static int s_rc_valid, s_no_comb = -1;
 
@@ -2019,19 +1652,16 @@ static void bump_log(const Nv2aBatch *b, uint32_t st, uint32_t mode)
             (double)rc->bump_mat[st][0], (double)rc->bump_mat[st][1],
             (double)rc->bump_mat[st][2], (double)rc->bump_mat[st][3],
             (double)rc->bump_scale[st], (double)rc->bump_offset[st],
-            (double)b->vertices[0].st[st][0], (double)b->vertices[0].st[st][1],
-            (double)b->vertices[0].st[st][3]);
+            (double)(b->vertices ? b->vertices[0].st[st][0] : 0.0f),
+            (double)(b->vertices ? b->vertices[0].st[st][1] : 0.0f),
+            (double)(b->vertices ? b->vertices[0].st[st][3] : 0.0f));
 }
 
-static int rc_upload(const Nv2aBatch *b, const Nv2aVertex *v)
+static int rc_upload(const Nv2aBatch *b)
 {
     const Nv2aCombiner *rc = b->combiner;
-    uint32_t cin[8][4], ain[8][4], cout[8][2], flags[8][2];
-    float c0[8][4], c1[8][4], f0[4], f1[4];
-    int on = 0, i;
-    uint32_t n, ctl, per_stage_c0, per_stage_c1;
+    int i;
 
-    (void)v;
     /* The CPU rasteriser evaluates the combiner whenever the title has
      * programmed one (rc_seen), and falls back to modulate only otherwise.
      * Matching that exactly is the point: a batch whose combiner reads (0,0,0,1)
@@ -2066,94 +1696,17 @@ static int rc_upload(const Nv2aBatch *b, const Nv2aVertex *v)
      * which is black. rc_stage() now implements the same table as the CPU
      * rasteriser's rc_stage_fetch(), so the modes that read zero and the one
      * that kills the pixel do so here too. */
-    ctl = rc->control;
-    n = ctl & 0xFF;
-    if (n > 8)
-        n = 8;
-    per_stage_c0 = (ctl >> 8) & 0x10;    /* COMBINERCOUNT bit for c0 */
-    per_stage_c1 = (ctl >> 8) & 0x100;   /* ... and for c1 */
-    for (i = 0; i < 8; i++) {
-        uint32_t s = (uint32_t)i;
-        nv2a_rc_unpack(rc->factor0[per_stage_c0 ? s : 0], c0[i]);
-        nv2a_rc_unpack(rc->factor1[per_stage_c1 ? s : 0], c1[i]);
-        cin[i][0] = (rc->color_icw[i] >> 24) & 0xFF;
-        cin[i][1] = (rc->color_icw[i] >> 16) & 0xFF;
-        cin[i][2] = (rc->color_icw[i] >> 8) & 0xFF;
-        cin[i][3] = rc->color_icw[i] & 0xFF;
-        ain[i][0] = (rc->alpha_icw[i] >> 24) & 0xFF;
-        ain[i][1] = (rc->alpha_icw[i] >> 16) & 0xFF;
-        ain[i][2] = (rc->alpha_icw[i] >> 8) & 0xFF;
-        ain[i][3] = rc->alpha_icw[i] & 0xFF;
-        cout[i][0] = rc->color_ocw[i];
-        cout[i][1] = rc->alpha_ocw[i];
-        flags[i][0] = rc->color_ocw[i] >> 12;
-        flags[i][1] = rc->alpha_ocw[i] >> 12;
-    }
-    nv2a_rc_unpack(rc->final_c0, f0);
-    nv2a_rc_unpack(rc->final_c1, f1);
-    {
-        /* SET_CLIP_PLANE_MODE: one bit per stage per coordinate channel. */
-        uint32_t clip[8][4];
-        int j;
-        for (i = 0; i < 8; i++)
-            for (j = 0; j < 4; j++)
-                clip[i][j] = (b->clip_plane_mode >> (i * 4 + j)) & 1u;
-        glUniform4uiv(u_rc_clip, 8, (const GLuint *)clip);
-    }
-    on = 1;
-
-    glUniform1i(u_rc_stages, (int)n);
-    glUniform1i(u_rc_muxalpha, (int)((ctl >> 8) & 1));
-    glUniform1ui(u_rc_stpar, rc->stage_program);
-    {
-        /* The bump-env matrix, or identity for a stage the title never
-         * programmed: the shader always multiplies by it, and an all-zero
-         * matrix would collapse the barycentric offsets a stage-6 sample
-         * needs. Scale/offset only matter for BUMPENVMAP_LUMINANCE. */
-        float bm[4][4], so[4][2];
-        unsigned k;
-        for (k = 0; k < 4; k++) {
-            if (rc->bump_valid & (1u << k)) {
-                bm[k][0] = rc->bump_mat[k][0];
-                bm[k][1] = rc->bump_mat[k][1];
-                bm[k][2] = rc->bump_mat[k][2];
-                bm[k][3] = rc->bump_mat[k][3];
-                so[k][0] = rc->bump_scale[k];
-                so[k][1] = rc->bump_offset[k];
-            } else {
-                bm[k][0] = 1.0f; bm[k][1] = 0.0f;
-                bm[k][2] = 0.0f; bm[k][3] = 1.0f;
-                so[k][0] = 1.0f; so[k][1] = 0.0f;
-            }
-        }
-        glUniform4fv(u_rc_bump, 4, (const GLfloat *)bm);
-        glUniform2fv(u_rc_bump_so, 4, (const GLfloat *)so);
-    }
-    glUniform4uiv(u_rc_cin, 8, (const GLuint *)cin);
-    glUniform4uiv(u_rc_ain, 8, (const GLuint *)ain);
-    glUniform2uiv(u_rc_cout, 8, (const GLuint *)cout);
-    glUniform2uiv(u_rc_flags, 8, (const GLuint *)flags);
-    glUniform4fv(u_rc_c0, 8, (const GLfloat *)c0);
-    glUniform4fv(u_rc_c1, 8, (const GLfloat *)c1);
-    glUniform2ui(u_rc_final, rc->final0, rc->final1);
-    glUniform4fv(u_rc_fc0, 1, f0);
-    glUniform4fv(u_rc_fc1, 1, f1);
-    {
-        /* FOG_COLOR is R in bits 0-7, the reverse of a D3DCOLOR. */
-        float fogc[4];
-        nv2a_rc_unpack(b->fog_color, fogc);
-        { float r = fogc[2]; fogc[2] = fogc[0]; fogc[0] = r; }
-        glUniform4fv(u_rc_fog, 1, fogc);
-    }
+    pb_rc_block(&s_ub_rc, rc, b->clip_plane_mode, b->fog_color);
+    s_ub_sent &= ~(1u << UB_RC);
     /* RECOMP_GL_NO_COMB: skip the register combiners and modulate stage 0 by
      * the vertex colour, which is the back end's original pixel stage. A
      * scene that paints black with the combiner on and lit without it has a
      * combiner problem; one that is black either way has a colour or texture
      * problem. */
-    set_rc_on(s_no_comb ? 0 : on);
+    set_rc_on(s_no_comb ? 0 : 1);
     /* Stage 0's texture is also the one the fallback path samples. */
     set_textured(b->textures[0] && s_stage_ok[0] ? 1 : 0);
-    return on;
+    return 1;
 
   off:
     /* No combiner (or one whose stage modes this shader does not evaluate):
@@ -2201,8 +1754,8 @@ static void state_env_init(void)
      * and alpha test still apply, so what is magenta is geometry that is
      * drawn and passes every gate -- the answer to "is the missing thing not
      * submitted, or not painted". */
-    glUniform1i(u_flat, getenv("RECOMP_GL_FLAT") != NULL ? 1 : 0);
-    glUniform1i(u_alphaone, getenv("RECOMP_GL_ALPHA_ONE") != NULL ? 1 : 0);
+    s_ub_draw.flat = getenv("RECOMP_GL_FLAT") != NULL ? 1 : 0;
+    s_ub_draw.alpha_one = getenv("RECOMP_GL_ALPHA_ONE") != NULL ? 1 : 0;
 }
 
 /* [thug] The XDK's screen-space offset, taken back out. Xbox D3D adds it to
@@ -2281,14 +1834,10 @@ static void apply_state(const Nv2aRenderState *rs, const Nv2aSurface *s,
     s_state_valid = 1;
     s_gl_dirty = 0;
     /* [thug] The target covers the surface from (0,0) at its logical size. */
-    glUniform2f(u_surf, (float)(s_cur ? s_cur->lw : s->width),
-                (float)(s_cur ? s_cur->lh : s->height));
-    {
-        float ox, oy;
-        screen_offset(s, &ox, &oy);
-        glUniform2f(u_origin, ox, oy);
-    }
-    glUniform1f(u_incz, 1.0f / (float)z_divisor(rs));
+    s_ub_draw.surf[0] = (float)(s_cur ? s_cur->lw : s->width);
+    s_ub_draw.surf[1] = (float)(s_cur ? s_cur->lh : s->height);
+    screen_offset(s, &s_ub_draw.origin[0], &s_ub_draw.origin[1]);
+    s_ub_draw.inv_z = 1.0f / (float)z_divisor(rs);
 
     if (rs->blend_enable && !s_no_blend) {
         glEnable(GL_BLEND);
@@ -2317,10 +1866,9 @@ static void apply_state(const Nv2aRenderState *rs, const Nv2aSurface *s,
         glDepthMask(rs->depth_write ? GL_TRUE : GL_FALSE);
     }
 
-    glUniform1i(u_alphatest,
-                (rs->alpha_test_enable && !s_no_alpha) ? 1 : 0);
-    glUniform1i(u_alphafunc, (int)rs->alpha_func);
-    glUniform1f(u_alpharef, (float)(rs->alpha_ref & 0xFF) / 255.0f);
+    s_ub_draw.alpha_test = (rs->alpha_test_enable && !s_no_alpha) ? 1 : 0;
+    s_ub_draw.alpha_func = (int32_t)rs->alpha_func;
+    s_ub_draw.alpha_ref = (float)(rs->alpha_ref & 0xFF) / 255.0f;
     /* [thug] Coverage from alpha for an alpha-tested draw into a
      * multisampled target (the shader's uA2C). */
     /* THUG never turns blending off: opaque surfaces blend ONE, ZERO, and its
@@ -2334,10 +1882,10 @@ static void apply_state(const Nv2aRenderState *rs, const Nv2aSurface *s,
         int over = rs->blend_src == 0x0302 && rs->blend_dst == 0x0303;
         int cuts = rs->alpha_func == 0x204                      /* GREATER */
                    || (rs->alpha_func == 0x206 && (rs->alpha_ref & 0xFF));  /* GEQUAL > 0 */
-        s_a2c_on = s_sample_mask_ok && s_cur && s_cur->samples > 1
+        s_a2c_on = g_pb_sample_mask && s_cur && s_cur->samples > 1
                    && rs->alpha_test_enable && !s_no_alpha && (opaque || over) && cuts;
     }
-    glUniform1i(u_a2c, s_a2c_on ? (GLint)s_cur->samples : 0);
+    s_ub_draw.a2c = s_a2c_on ? (int32_t)s_cur->samples : 0;
 
     if (s_allchan) {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -2427,8 +1975,10 @@ static void apply_state(const Nv2aRenderState *rs, const Nv2aSurface *s,
 
 /* ── The back end ───────────────────────────────────────────────────────── */
 
+static void raw_end(void);
 static uint32_t s_frame;
 static int s_zeta_log;                /* THUG_GL_ZETA_LOG=1: shared-zeta clears */
+#define CAPTURE_FRAMES 3
 static int s_capture_left;            /* the glitch capture (below) */
 static unsigned s_capture_draw;
 
@@ -2443,6 +1993,7 @@ static void gl_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         return;
     if (!gl_ready())
         return;
+    raw_end();
     t = target_for(s, rs);
     if (!t)
         return;
@@ -2964,25 +2515,30 @@ static void capture_draw(const Nv2aSurface *s, const Nv2aBatch *b, const GlTarge
 /* Every stage the title programmed, then the pixel stage itself, just before
  * the draw call. A stage with nothing to bind gets a white texel, which is
  * what the CPU rasteriser's sampler returns when it cannot read one. */
-static void draw_bind_stages(const Nv2aBatch *b)
+static void draw_bind_stages(const Nv2aBatch *b, int w_one)
 {
-    int i, up = ui_up_factor(b);
+    int i, up = ui_up_factor(b, w_one);
 
     for (i = 0; i < 4; i++) {
         s_stage_ok[i] = stage_bind(i, b->textures[i], s_frame, i == 0 ? up : 0);
         if (!s_stage_ok[i])
             bind_unit(i, s_white, 0);
     }
-    /* [thug] Each stage's coordinate scale, as stage_bind worked it out,
-     * sent only when it changed. */
-    {
-        static GLfloat last[4][2] = { { -1, -1 } };
-        if (memcmp(last, s_stage_sc, sizeof last) != 0) {
-            glUniform2fv(u_texscale, 4, &s_stage_sc[0][0]);
-            memcpy(last, s_stage_sc, sizeof last);
-        }
+    /* [thug] Each stage's coordinate scale, as stage_bind worked it out. */
+    for (i = 0; i < 4; i++) {
+        s_ub_draw.tex_scale[i][0] = s_stage_sc[i][0];
+        s_ub_draw.tex_scale[i][1] = s_stage_sc[i][1];
     }
-    rc_upload(b, &b->vertices[0]);
+    rc_upload(b);
+    if (s_ub_draw.flat || s_ub_draw.alpha_one) {
+        s_pixel_now = 0;              /* diagnostics the general shader does */
+    } else {
+        PsKey k;
+        ps_key(&k, s_ub_draw.rc_on ? b->combiner : NULL, b->clip_plane_mode,
+               s_ub_draw.textured, s_ub_draw.alpha_test ? b->state->alpha_func : 0,
+               s_ub_draw.a2c);
+        s_pixel_now = pb_pixel(&k);
+    }
 }
 
 /* After a draw call: the counters, the probe's after-pixel, dirty marks. */
@@ -3006,12 +2562,17 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     size_t need, out;
     uint32_t i, dropped = 0;
     int probe_drew = 0;
+    /* A shader for this pixel setup and vertices from here is worth making,
+     * unless the batch will not come this way for long. */
+    unsigned plain_wanted = !s_raw_waits;
     GlVert *dstv;
 
+    s_raw_waits = 0;
     if (!s_ready || !b || !b->count)
         return;
     if (!gl_ready())
         return;
+    raw_end();
     t = target_for(s, b->state);
     if (!t)
         return;
@@ -3062,7 +2623,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             }
         }
     }
-    if (s_capture_left > 0)
+    if (s_capture_left && s_capture_left < CAPTURE_FRAMES)
         capture_draw(s, b, t);
     if (probe_drew)
         probe_pixel("pre", s);
@@ -3133,7 +2694,9 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         s_draw_first = (GLint)((s_vbo_head + pad) / sizeof(GlVert));
         ioff = s_vbo_head + pad + vbytes;
         s_vbo_head = ioff + ((out * isz + 3) & ~(size_t)3);
-        draw_bind_stages(b);
+        draw_bind_stages(b, 0);
+        pb_use(pb_program(PB_VERTEX_PLAIN, s_pixel_now, plain_wanted));
+        ub_sync();
         glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)out,
                                  wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
                                  (const void *)(uintptr_t)ioff, s_draw_first);
@@ -3144,9 +2707,10 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     need = (size_t)tri_count(b) * 3u;
     if (s_vbo_ptr) {
         /* [thug] Straight into the mapped ring. */
-        dstv = (GlVert *)vbo_reserve(need * sizeof(GlVert));
-        if (!dstv)
+        if (!vbo_reserve((need + 1) * sizeof(GlVert)))
             return;
+        s_vbo_head = (s_vbo_head + sizeof(GlVert) - 1) / sizeof(GlVert) * sizeof(GlVert);
+        dstv = (GlVert *)(s_vbo_ptr + s_vbo_head);
     } else {
         if (need > s_verts_cap) {
             GlVert *grown = (GlVert *)realloc(s_verts, need * sizeof *grown);
@@ -3214,9 +2778,301 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         s_draw_first = first;
     }
 
-    draw_bind_stages(b);
+    draw_bind_stages(b, 0);
+    pb_use(pb_program(PB_VERTEX_PLAIN, s_pixel_now, plain_wanted));
+    ub_sync();
     glDrawArrays(GL_TRIANGLES, s_draw_first, (GLsizei)out);
     draw_done(s, t, (uint32_t)(out / 3), probe_drew);
+}
+
+/* ── [thug] Batches as the title stored them ────────────────────────────────
+ *
+ * The executor offers each batch before it transforms anything
+ * (Nv2aBackend.draw_raw): the title's vertices and indices as they are, and
+ * the vertex shader and constants that turn them into what gl_draw's vertices
+ * hold. The vertices are copied into the ring and the GPU does the rest.
+ * Transforming them on the CPU was most of a busy frame's time (New Jersey,
+ * looking into the town: 17 ms).
+ *
+ * The serials in Nv2aRawBatch say what changed since the last batch, so only
+ * that is set up again. A level's geometry mostly arrives as runs of batches
+ * that share all of it, but they are drawn one by one: a glMultiDraw* call for
+ * a run saves nothing measurable, and makes NVIDIA's driver thread (X11) stop
+ * and wait, which costs more than everything else the driver does.
+ *
+ * gl_draw_raw returns 0 for a batch it leaves to gl_draw: one whose shader is
+ * still being compiled, and the few whose transformed vertices something here
+ * looks at. THUG_GL_RAW=0 leaves them all (A/B). */
+
+/* One vertex layout as a vertex array object over the ring. */
+typedef struct {
+    uint32_t    stride;
+    Nv2aRawAttr attr[16];
+    GLuint      vao;
+} RawVao;
+#define RAW_VAOS 512u                 /* a power of two, never more than half full */
+static RawVao   s_raw_vao[RAW_VAOS];
+static uint32_t s_raw_vao_n;
+
+static struct {
+    int      live;                    /* GL holds the last raw batch's state */
+    uint32_t pixel_serial, layout_serial, constants_serial, vs_serial;
+    int      vs_known;                /* vs_serial's fields below are set */
+    int      two_d;                   /* 1: w is 1 throughout; -1: leave it to gl_draw */
+    int      vertex;                  /* pb_vertex's handle, 0: not asked */
+    GLuint   prog;                    /* the program with the pixel state's, in use */
+    GlTarget *target;
+} s_raw;
+static int s_raw_clip_on;
+
+/* The programs for raw batches clip to the near plane by gl_ClipDistance and
+ * rely on depth being clamped rather than clipped; no other program does. */
+static void raw_clip(int on)
+{
+    if (on == s_raw_clip_on)
+        return;
+    if (on) {
+        glEnable(GL_CLIP_DISTANCE0);
+        glEnable(GL_DEPTH_CLAMP);
+    } else {
+        glDisable(GL_CLIP_DISTANCE0);
+        glDisable(GL_DEPTH_CLAMP);
+    }
+    s_raw_clip_on = on;
+}
+
+/* Before anything else touches GL state: every other entry point of the back
+ * end starts with it. */
+static void raw_end(void)
+{
+    raw_clip(0);
+    s_raw.live = 0;
+}
+
+static GLuint raw_vao(const Nv2aRawBatch *b)
+{
+    uint32_t h = b->stride * 2654435761u, i, w[sizeof b->attr / 4];
+    RawVao *v;
+
+    memcpy(w, b->attr, sizeof w);
+    for (i = 0; i < sizeof w / 4; i++)
+        h = (h ^ w[i]) * 2654435761u;
+    for (h ^= h >> 16;; h++) {
+        v = &s_raw_vao[h % RAW_VAOS];
+        if (!v->vao)
+            break;
+        if (v->stride == b->stride && memcmp(v->attr, b->attr, sizeof v->attr) == 0)
+            return v->vao;
+    }
+    if (s_raw_vao_n >= RAW_VAOS / 2)
+        return 0;
+    s_raw_vao_n++;
+    v->stride = b->stride;
+    memcpy(v->attr, b->attr, sizeof v->attr);
+    glGenVertexArrays(1, &v->vao);
+    glBindVertexArray(v->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_vbo);
+    for (i = 0; i < 16; i++) {
+        const void *off = (const void *)(uintptr_t)b->attr[i].offset;
+        GLint n = b->attr[i].size;
+        GLsizei st = (GLsizei)b->stride;
+        if (!n)
+            continue;
+        glEnableVertexAttribArray(i);
+        switch (b->attr[i].type) {       /* as fetch_attr reads them */
+        case 0:  glVertexAttribPointer(i, GL_BGRA, GL_UNSIGNED_BYTE, GL_TRUE, st, off); break;
+        case 2:  glVertexAttribPointer(i, n, GL_FLOAT, GL_FALSE, st, off); break;
+        case 4:  glVertexAttribPointer(i, n, GL_UNSIGNED_BYTE, GL_TRUE, st, off); break;
+        case 6:  glVertexAttribIPointer(i, 1, GL_INT, st, off); break;
+        default: glVertexAttribPointer(i, n, GL_SHORT, GL_FALSE, st, off); break;
+        }
+    }
+    return v->vao;
+}
+
+/* What the vertex shader says about the batch: whether it is 2D art, which
+ * "smooth text and icons" looks for (ui_up_factor). The fixed-function unit
+ * says so with a composite matrix that leaves w at 1. A vertex program
+ * without RCC never divides by w: it is D3D's own for vertices already on the
+ * screen, or a copy, and gl_draw knows those by their vertices. */
+static int raw_two_d(const Nv2aRawBatch *b)
+{
+    const Nv2aVsKey *k = b->vs;
+    uint32_t i;
+
+    if (!k->program) {
+        const float *w = b->constants[NV2A_FFP_C_COMPOSITE + 3];
+        return w[0] == 0.0f && w[1] == 0.0f && w[2] == 0.0f && w[3] == 1.0f;
+    }
+    for (i = 0; i < k->count; i++)
+        if (((k->code[i][1] >> 25) & 7u) == 3)
+            return 0;
+    return -1;
+}
+
+/* Is this what is_trail_composite looks for? It decides by the vertices. */
+static int raw_maybe_trail(const Nv2aRawBatch *b)
+{
+    const Nv2aRenderState *rs = b->pixel->state;
+    const Nv2aTexture *tx = b->pixel->textures[0];
+
+    return b->index_count <= 6 && tx && rs->blend_enable && rs->blend_src == 0x0302
+        && rs->blend_dst == 0x0303 && fmt_without_alpha(tx->color)
+        && target_by_va(tx->offset) != NULL;
+}
+
+/* The pixel side, as gl_draw sets it up. */
+static int raw_pixel_state(const Nv2aRawBatch *b)
+{
+    const Nv2aBatch *px = b->pixel;
+    GlTarget *t = target_for(b->surface, px->state);
+    int i;
+
+    if (!t)
+        return 0;
+    if (s_msaa > 1) {
+        for (i = 0; i < 4; i++) {
+            const Nv2aTexture *tx = px->textures[i];
+            GlTarget *rt = tx ? target_by_va(tx->offset) : NULL;
+            if (rt && rt != t && rt->ms_dirty && rt->samples > 1)
+                target_resolve(rt);
+        }
+    }
+    target_bind(t, b->surface);
+    apply_state(px->state, b->surface, s_frame);
+    draw_bind_stages(px, s_raw.two_d == 1);
+    s_raw.target = t;
+    s_raw.pixel_serial = b->pixel_serial;
+    return 1;
+}
+
+static int gl_draw_raw(const Nv2aRawBatch *b)
+{
+    int arrays = b->indices == NULL, two_d;
+    GLenum mode = b->prim == 5 ? GL_TRIANGLES : b->prim == 6 ? GL_TRIANGLE_STRIP
+                                                             : GL_TRIANGLE_FAN;
+    size_t at, ibytes = arrays ? 0 : (size_t)b->index_count * 2;
+    uint32_t i, tris;
+
+    if (!s_ready || !gl_ready())
+        return 0;
+    /* The capture's draw records are of transformed vertices. */
+    s_raw_waits = s_capture_left && s_capture_left < CAPTURE_FRAMES;
+    if (s_raw_waits)
+        return 0;
+
+    if (!s_raw.vs_known || b->vs_serial != s_raw.vs_serial) {
+        s_raw.vs_known = 1;
+        s_raw.vs_serial = b->vs_serial;
+        s_raw.vertex = 0;
+        s_raw.prog = 0;
+    }
+    if (!s_raw.live || b->constants_serial != s_raw.constants_serial) {
+        two_d = raw_two_d(b);
+        if (two_d != s_raw.two_d) {
+            s_raw.two_d = two_d;
+            s_raw.live = 0;               /* which texture it wants may differ */
+        }
+    }
+    if (s_raw.two_d < 0)
+        return 0;
+    if (!s_raw.vertex) {
+        s_raw.vertex = pb_vertex(b->vs, b->vs_hash);
+        if (!s_raw.vertex)
+            return 0;
+    }
+    if (!vbo_reserve(b->stride + (size_t)b->vertex_bytes + ibytes + 8))
+        return 0;
+
+    if (!s_raw.live || b->pixel_serial != s_raw.pixel_serial) {
+        s_raw.live = 0;
+        if (raw_maybe_trail(b) || !raw_pixel_state(b))
+            return 0;
+        s_raw.prog = 0;
+        raw_clip(1);
+    }
+    if (!s_raw.prog) {
+        s_raw.prog = pb_program(s_raw.vertex, s_pixel_now, 64 + b->vertex_count);
+        if (!s_raw.prog) {
+            s_raw.live = 0;
+            s_raw_waits = 1;
+            return 0;
+        }
+        pb_use(s_raw.prog);
+    }
+    if (!s_raw.live || b->layout_serial != s_raw.layout_serial) {
+        GLuint vao = raw_vao(b);
+        s_vao_bound = 0;
+        if (!vao)
+            return 0;
+        glBindVertexArray(vao);
+        s_raw.layout_serial = b->layout_serial;
+    }
+    if (!s_raw.live || b->constants_serial != s_raw.constants_serial
+            || !(s_ub_sent & (1u << UB_XF))) {
+        s_raw.constants_serial = b->constants_serial;
+        if (!b->vs->current) {
+            ub_send(UB_XF, b->head, sizeof *b->head, b->constants,
+                    (size_t)b->vs->constants * 16);
+        } else {
+            /* The current attribute values follow the constants. */
+            static float c[192 + 16][4];
+            size_t n = b->vs->constants;
+            memcpy(c, b->constants, n * 16);
+            memcpy(c[n], b->current, 16 * 16);
+            ub_send(UB_XF, b->head, sizeof *b->head, c, (n + 16) * 16);
+        }
+    }
+    s_raw.live = 1;
+    ub_sync();
+
+    /* The vertices on a whole vertex of the ring, for the base vertex. */
+    at = (s_vbo_head + b->stride - 1) / b->stride * b->stride;
+    memcpy(s_vbo_ptr + at, b->vertices, b->vertex_bytes);
+    s_vbo_head = (at + b->vertex_bytes + 3) & ~(size_t)3;
+    if (arrays) {
+        glDrawArrays(mode, (GLint)(at / b->stride), (GLsizei)b->index_count);
+    } else {
+        uint16_t *o = (uint16_t *)(s_vbo_ptr + s_vbo_head);
+        const uint32_t *ix = b->indices;
+        uint32_t first = b->first, n = b->index_count;
+        for (i = 0; i < n; i++)
+            o[i] = (uint16_t)(ix[i] - first);
+        glDrawElementsBaseVertex(mode, (GLsizei)n, GL_UNSIGNED_SHORT,
+                                 (const void *)(uintptr_t)s_vbo_head,
+                                 (GLint)(at / b->stride));
+        s_vbo_head = (s_vbo_head + ibytes + 3) & ~(size_t)3;
+    }
+
+    tris = mode == GL_TRIANGLES ? b->index_count / 3 : b->index_count - 2;
+    s_cur_draws++;
+    s_cur_tris += tris;
+    s_st.draws++;
+    s_st.raw++;
+    s_st.tris += tris;
+    s_st.a2c += s_a2c_on ? 1 : 0;
+    s_frame_dirty = 1;
+    s_raw.target->ms_dirty = 1;
+    return 1;
+}
+
+/* Can the ring take raw batches, and does nothing in the environment look at
+ * transformed vertices? */
+static int raw_wanted(void)
+{
+    static const char *const here[] = {
+        "RECOMP_GL_COMB", "RECOMP_GL_COMB3", "RECOMP_GL_PROBE", "RECOMP_GL_PROBE_TEX",
+        "THUG_GL_DEPTH_VIA_W" };
+    const char *e = getenv("THUG_GL_RAW");
+    size_t i;
+
+    if (!s_vbo_ptr || (e && *e == '0'))
+        return 0;
+    for (i = 0; i < sizeof here / sizeof here[0]; i++)
+        if (getenv(here[i]))
+            return 0;
+    return 1;
 }
 
 /* Put the frame where the rest of the runtime already looks for it: the
@@ -3322,14 +3178,20 @@ static void readback(void)
 
 /* [thug] The executor's present_sync: before it snapshots or dumps the
  * frame, put the frame in guest memory. Registered only when wanted. */
-static void gl_present_sync(void)
+static void present_sync(void *unused)
 {
-    if (!s_ready || !gl_ready())
-        return;
+    (void)unused;
+    raw_end();
     if (s_frame_dirty && s_cur) {
         readback();
         s_frame_dirty = 0;
     }
+}
+
+static void gl_present_sync(void)
+{
+    if (s_ready && gl_ready())
+        glt_run(present_sync, NULL);
 }
 
 /* The surface the frame is presented from: the one drawn last, which is the
@@ -3552,12 +3414,16 @@ static void dump_target(GlTarget *t)
     dump_target_to(t, path);
 }
 
-/* [thug] Glitch capture (F10; nv2a_pb_gl_request_capture): the next two
- * frames in full, for a report of something that is on screen only briefly.
- * Every draw goes to the log as a [CAPTURE] line (index, target, each stage's
- * texture: linear or swizzled, and whether it is a render target) followed by
- * the probe's full record ([GLPROBE] lines: state, vertices, coordinates,
- * combiner); at each flip every render target is written as PPM to
+/* [thug] Glitch capture (F10; nv2a_pb_gl_request_capture): the next three
+ * frames, for a report of something that is on screen only briefly. The first
+ * is drawn as it would have been, so it shows a fault in the GPU's vertex path
+ * (gl_draw_raw) too. The other two take the CPU's (gl_draw), whose transformed
+ * vertices the records are made of; a glitch in the first picture and not in
+ * these is that path's.
+ * Every draw of those two goes to the log as a [CAPTURE] line (index, target,
+ * each stage's texture: linear or swizzled, and whether it is a render target)
+ * followed by the probe's full record ([GLPROBE] lines: state, vertices,
+ * coordinates, combiner); at each flip every render target is written as PPM to
  * <state dir>/captures/<time>/ (thug_launch_state_dir: $XDG_STATE_HOME/
  * thug-pc-port, else ~/.local/state/thug-pc-port; %LOCALAPPDATA%\thug-pc-port
  * on Windows). */
@@ -3605,8 +3471,8 @@ static int capture_begin(void)
 {
     if (!capture_dir_make(s_capture_dir, sizeof s_capture_dir, ""))
         return 0;
-    fprintf(stderr, "[CAPTURE] capturing flips %u-%u into %s\n", (unsigned)s_frame,
-            (unsigned)s_frame + 1, s_capture_dir);
+    fprintf(stderr, "[CAPTURE] capturing flips %u-%u into %s (draw records from the second)\n",
+            (unsigned)s_frame + 1, (unsigned)s_frame + CAPTURE_FRAMES, s_capture_dir);
     s_capture_draw = 0;
     return 1;
 }
@@ -3698,6 +3564,14 @@ static void capture_flip(void)
             (unsigned)s_frame, s_capture_draw, n);
 }
 
+/* [thug] For replays (src/host/replay.c). */
+static char s_dump_next[1400];
+
+void nv2a_pb_gl_dump_next(const char *path)
+{
+    snprintf(s_dump_next, sizeof s_dump_next, "%s", path);
+}
+
 /* [thug] Brightness (THUG_BRIGHTNESS, the overlay's slider): the presented
  * frame through a gamma curve, out = in^(1/b), which lifts or lowers the
  * midtones and keeps black and white where they are. At 1 the frame is
@@ -3735,8 +3609,8 @@ static int present_pass_ready(void)
 
     if (s_pp_prog || failed)
         return s_pp_prog != 0;
-    vs = compile(GL_VERTEX_SHADER, k_pp_vs);
-    fs = compile(GL_FRAGMENT_SHADER, k_pp_fs);
+    vs = pb_compile(GL_VERTEX_SHADER, k_pp_vs);
+    fs = pb_compile(GL_FRAGMENT_SHADER, k_pp_fs);
     if (vs && fs) {
         s_pp_prog = glCreateProgram();
         glAttachShader(s_pp_prog, vs);
@@ -3757,7 +3631,7 @@ static int present_pass_ready(void)
     glUniform1i(glGetUniformLocation(s_pp_prog, "uFrame"), 0);
     u_pp_gamma = glGetUniformLocation(s_pp_prog, "uGamma");
     glGenVertexArrays(1, &s_pp_vao);
-    glUseProgram(s_prog);
+    pb_use_lost();
     return 1;
 }
 
@@ -3778,7 +3652,7 @@ static void present_with_brightness(GlTarget *t, float b, int x, int y, int w, i
     glBindSampler(0, 0);
     glBindVertexArray(s_pp_vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
-    glUseProgram(s_prog);
+    pb_use_lost();
     glViewport(0, 0, s_draw_w, s_draw_h);
 }
 
@@ -3829,29 +3703,155 @@ static void present(GlTarget *t)
         s_overlay(dw, dh);
     }
     SDL_GL_SwapWindow(s_win);
-    /* [thug] Frame limiter: hold this thread -- and through the pushbuffer,
-     * the game -- to the chosen rate. Game time is real time (see
-     * sub_00173F80), so a limit changes smoothness, never speed. */
-    {
-        static struct timespec next;
-        int lim = s_fps_limit;
-        if (lim > 0) {
-            struct timespec now;
-            long long step = 1000000000LL / lim, ahead;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            ahead = (long long)(next.tv_sec - now.tv_sec) * 1000000000LL
-                  + (next.tv_nsec - now.tv_nsec);
-            if (ahead > 0 && ahead <= step)
-                thug_sleep_until(&next);  /* precise on Windows too */
-            else
-                next = now;           /* late, or the first frame: restart */
-            next.tv_nsec += step;
-            while (next.tv_nsec >= 1000000000L) {
-                next.tv_nsec -= 1000000000L;
-                next.tv_sec++;
-            }
-        }
+}
+
+/* [thug] Frame limiter: gl_flip holds the executor's thread -- and through the
+ * pushbuffer, the game -- until s_hold. Game time is real time (see
+ * sub_00173F80), so a limit changes smoothness, never speed. Returns the time
+ * to spare until then, in ms, 0 when there is none to wait for. */
+static struct timespec s_hold;
+static int s_holding;
+
+static double frame_limit(void)
+{
+    static struct timespec next;      /* when the frame after this may start */
+    struct timespec now;
+    long long step, ahead;
+    int lim = s_fps_limit;
+
+    s_holding = 0;
+    if (lim <= 0)
+        return 0.0;
+    step = 1000000000LL / lim;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    ahead = (long long)(next.tv_sec - now.tv_sec) * 1000000000LL
+          + (next.tv_nsec - now.tv_nsec);
+    if (ahead > 0 && ahead <= step) {
+        s_hold = next;
+        s_holding = 1;
+    } else {
+        next = now;                   /* late, or the first frame: restart */
+        ahead = 0;
     }
+    next.tv_nsec += step;
+    while (next.tv_nsec >= 1000000000L) {
+        next.tv_nsec -= 1000000000L;
+        next.tv_sec++;
+    }
+    return (double)ahead * 1e-6;
+}
+
+/* [thug] The filler behind nv2a_pb_gl_measure_gpu: busy work for the GPU, in
+ * a surface nothing reads. */
+static const char *k_fill_fs =
+    "#version 330 core\n"
+    "out vec4 frag;\n"
+    "void main() {\n"
+    "    vec2 p = gl_FragCoord.xy * 0.001;\n"
+    "    for (int i = 0; i < 400; i++)\n"
+    "        p = fract(sin(p.yx * 12.9898 + 0.1) * 43758.5453);\n"
+    "    frag = vec4(p, 0.0, 1.0);\n"
+    "}\n";
+
+static void filler_draw(GLuint prog, GLuint vao, GLuint fbo, int n)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glViewport(0, 0, 1024, 1024);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(prog);
+    glBindVertexArray(vao);
+    while (n-- > 0)
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    pb_use_lost();
+    s_gl_dirty = 1;                    /* what the title's draws rely on */
+    s_vao_bound = 0;
+    s_bound_fbo = 0;
+    unit_cache_reset();
+}
+
+static int by_ns(const void *a, const void *b)
+{
+    GLuint64 x = *(const GLuint64 *)a, y = *(const GLuint64 *)b;
+    return (x > y) - (x < y);
+}
+
+unsigned nv2a_pb_gl_shaders_pending(void)
+{
+    unsigned ready, pending, failed;
+
+    pb_programs_count(&ready, &pending, &failed);
+    return pending;
+}
+
+double nv2a_pb_gl_measure_gpu(void (*pass)(void), int n)
+{
+    GLuint vs, fs, prog, vao, fbo, tex, q[2];
+    GLuint64 t[2], ns[64];
+    int i, fill = 4;
+
+    if (!s_ready || !gl_ready() || n < 1)
+        return 0.0;
+    if (n > 64)
+        n = 64;
+    raw_end();
+    vs = pb_compile(GL_VERTEX_SHADER, k_pp_vs);
+    fs = pb_compile(GL_FRAGMENT_SHADER, k_fill_fs);
+    prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    glGenVertexArrays(1, &vao);
+    glGenTextures(1, &tex);
+    glGenFramebuffers(1, &fbo);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1024, 1024, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glGenQueries(2, q);
+
+    /* Long enough to outlast the CPU's part of any frame: 60 ms. */
+    for (i = 0; i < 12; i++) {
+        glFinish();
+        glQueryCounter(q[0], GL_TIMESTAMP);
+        filler_draw(prog, vao, fbo, fill);
+        glQueryCounter(q[1], GL_TIMESTAMP);
+        glGetQueryObjectui64v(q[0], GL_QUERY_RESULT, &t[0]);
+        glGetQueryObjectui64v(q[1], GL_QUERY_RESULT, &t[1]);
+        if (t[1] - t[0] > 60000000ull)
+            break;
+        fill *= 2;
+    }
+    for (i = 0; i < n; i++) {
+        glFinish();
+        filler_draw(prog, vao, fbo, fill);
+        glQueryCounter(q[0], GL_TIMESTAMP);
+        glFlush();
+        pass();
+        glQueryCounter(q[1], GL_TIMESTAMP);
+        glGetQueryObjectui64v(q[0], GL_QUERY_RESULT, &t[0]);
+        glGetQueryObjectui64v(q[1], GL_QUERY_RESULT, &t[1]);
+        ns[i] = t[1] - t[0];
+    }
+    qsort(ns, (size_t)n, sizeof ns[0], by_ns);
+    glDeleteQueries(2, q);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+    s_gl_dirty = 1;
+    s_vao_bound = 0;
+    s_bound_fbo = 0;
+    unit_cache_reset();
+    return (double)ns[n / 2] / 1e6;
 }
 
 /* [thug] Settings changed from another thread, applied here. */
@@ -3953,12 +3953,15 @@ static void frame_timing(void)
     s_last_tris = s_cur_tris;
 }
 
-static void gl_flip(void)
+/* The end of a frame, on the GL thread while the executor's waits: what is
+ * left in the queue comes first, and a frame is on its way to the screen
+ * before the next one starts, as ever. */
+static void flip(void *unused)
 {
     GlTarget *t;
 
-    if (!s_ready || !gl_ready())
-        return;
+    (void)unused;
+    raw_end();
     frame_timing();
     if (s_verbose && (s_frame == 300 || s_frame == 3000 || s_frame == 6000)) {
         int k, any = 0;
@@ -3993,9 +3996,14 @@ static void gl_flip(void)
             dump_target(t);
         rec_frame(t);
         flicker_check(t);
+        if (s_dump_next[0]) {
+            dump_target_to(t, s_dump_next);
+            s_dump_next[0] = 0;
+        }
         if (s_visible)
             present(t);
     }
+    s_programs_left = pb_programs_work(frame_limit() - 1.0);
     if (s_stats) {
         static struct timespec t0;
         static uint32_t f0;
@@ -4030,10 +4038,17 @@ static void gl_flip(void)
             double dt = (double)(now.tv_sec - t0.tv_sec)
                       + (double)(now.tv_nsec - t0.tv_nsec) * 1e-9;
             uint32_t n = s_frame - f0;
+            static uint64_t busy0, waits0;
+            uint64_t busy, waits;
+            unsigned pr[3];
+            pb_programs_count(&pr[0], &pr[1], &pr[2]);
+            glt_stats(&busy, &waits);
             fprintf(stderr, "[GLSTAT] f%u %.1f fps | per frame: draws %u tris %u"
                     " gpu %.2f ms uploads %.1f (%.0f Ktexels) evict %.1f alias %.1f"
                     " hashKB %.0f polyoff %u | msaa %d: a2c %u resolves %.1f"
-                    " | flipped-surface changes %u, dropped tris %llu (total)\n",
+                    " | flipped-surface changes %u, dropped tris %llu (total)"
+                    " | on the GPU: %u draws, shaders %u, %u waiting, %u failed"
+                    " | GL thread: %.2f ms, waited for %.1f times\n",
                     s_frame, n / dt, s_st.draws / n,
                     s_st.tris / n, gpu_n ? gpu_ms_sum / gpu_n : 0.0,
                     (double)s_st.uploads / n,
@@ -4041,7 +4056,11 @@ static void gl_flip(void)
                     (double)s_st.evictions / n, (double)s_st.aliases / n,
                     (double)s_st.hash_bytes / n / 1024.0, s_st.polyoff / n,
                     s_msaa, s_st.a2c / n, (double)s_resolves / n, s_st.switches,
-                    (unsigned long long)s_dropped_tris);
+                    (unsigned long long)s_dropped_tris, s_st.raw / n,
+                    pr[0], pr[1], pr[2], (double)(busy - busy0) / n / 1e6,
+                    (double)(waits - waits0) / n);
+            busy0 = busy;
+            waits0 = waits;
             memset(&s_st, 0, sizeof s_st);
             s_resolves = 0;
             gpu_ms_sum = 0.0;
@@ -4116,7 +4135,7 @@ static void gl_flip(void)
     } else if (s_capture_req) {
         s_capture_req = 0;
         if (capture_begin())
-            s_capture_left = 2;
+            s_capture_left = CAPTURE_FRAMES;
     }
     rec_flip();
     apply_requests();
@@ -4125,6 +4144,17 @@ static void gl_flip(void)
     s_present = NULL;
     s_present_area = 0;
     s_frame++;
+}
+
+static void gl_flip(void)
+{
+    if (!s_ready || !gl_ready())
+        return;
+    glt_run(flip, NULL);
+    if (s_programs_left)              /* while this thread sleeps, and works */
+        glt_post(pb_programs_link, NULL);
+    if (s_holding)
+        thug_sleep_until(&s_hold);    /* precise on Windows too */
 }
 
 /* ── [thug] The window, for the host's event loop ─────────────────────────── */
@@ -4210,7 +4240,7 @@ void nv2a_pb_gl_stats(uint64_t *flips, uint32_t *w, uint32_t *h)
 
 /* [thug] Indexed batches: each shared vertex converted and uploaded once.
  * THUG_GL_NO_INDEXED=1 takes plain triangle lists again (an A/B switch). */
-static Nv2aBackend s_backend = { gl_clear, gl_draw, gl_flip, NV2A_BACKEND_INDEXED };
+static Nv2aBackend s_backend = { gl_clear, gl_draw, gl_flip, NV2A_BACKEND_INDEXED, NULL };
 
 static void GLAD_API_PTR gl_debug_message(GLenum source, GLenum type, GLuint id,
                                       GLenum severity, GLsizei length,
@@ -4230,9 +4260,13 @@ static void GLAD_API_PTR gl_debug_message(GLenum source, GLenum type, GLuint id,
 void nv2a_pb_gl_driver_thread(void)
 {
 #if !defined(_WIN32)
+    const char *vd = SDL_GetCurrentVideoDriver();     /* NULL before SDL video */
+
+    if (glt_wanted() || getenv("THUG_GL_NO_DRIVER_THREAD"))
+        return;
+    setenv("mesa_glthread", "true", 0);
     /* X11 only: NVIDIA's EGL (Wayland) then fails eglMakeCurrent off the main thread. */
-    const char *vd = SDL_GetCurrentVideoDriver();
-    if (!getenv("THUG_GL_NO_DRIVER_THREAD") && vd && strcmp(vd, "x11") == 0)
+    if (vd && strcmp(vd, "x11") == 0)
         setenv("__GL_THREADED_OPTIMIZATIONS", "1", 0);
 #endif
 }
@@ -4288,15 +4322,6 @@ int nv2a_pb_gl_init(void)
      * before SDL_Init, as the input layer already does (xinput_device.c). */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     thug_window_hints();               /* [thug] app ID, before SDL video */
-    /* [thug] Let the driver run its own work on a thread of its own: the
-     * executor's thread both decodes the pushbuffer and submits every draw,
-     * and the driver's share of that is large (NVIDIA's threaded
-     * optimisations; Mesa's glthread). Explicit settings win. Linux only:
-     * on Windows the driver's control panel owns that setting. */
-#if !defined(_WIN32)
-    if (!getenv("THUG_GL_NO_DRIVER_THREAD"))
-        setenv("mesa_glthread", "true", 0);
-#endif
     if (!SDL_WasInit(SDL_INIT_VIDEO) && SDL_Init(SDL_INIT_VIDEO) != 0) {
         fprintf(stderr, "[PBGL] SDL_Init: %s\n", SDL_GetError());
         return 0;
@@ -4425,8 +4450,10 @@ int nv2a_pb_gl_init(void)
     }
     nv2a_pb_gl_drawable_changed();
 
-    if (!program_build())
+    if (!pb_programs_init())
         return 0;
+    e = getenv("THUG_GL_DEPTH_VIA_W");
+    s_ub_draw.depth_via_w = e && *e && *e != '0';
 
     glGenVertexArrays(1, &s_vao);
     glBindVertexArray(s_vao);
@@ -4504,7 +4531,7 @@ int nv2a_pb_gl_init(void)
                 " alpha-tested edges %s)\n",
                 s_msaa > 1 ? (s_msaa == 2 ? "2x MSAA" : s_msaa == 4 ? "4x MSAA"
                                                                     : "8x MSAA") : "off",
-                s_msaa_max, s_sample_mask_ok ? "smoothed" : "not smoothed");
+                s_msaa_max, g_pb_sample_mask ? "smoothed" : "not smoothed");
     }
 
     /* [thug] Smooth text and icons (up_request): on unless THUG_UI_UPSCALE=0. */
@@ -4532,6 +4559,8 @@ int nv2a_pb_gl_init(void)
         s_backend.flags &= ~NV2A_BACKEND_INDEXED;
     /* [thug] With a present_sync only when something reads the frame from
      * guest memory: otherwise the frame never leaves the GPU. */
+    if (raw_wanted())
+        s_backend.draw_raw = gl_draw_raw;
     nv2a_backend_register_with_present_sync(&s_backend,
                                             s_readback ? gl_present_sync : NULL);
     fprintf(stderr, "[PBGL] OpenGL %s, %s; internal scale %.2f (%ux%u, %s), %s,"

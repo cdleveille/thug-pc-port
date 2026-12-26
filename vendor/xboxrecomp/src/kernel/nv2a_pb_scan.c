@@ -31,7 +31,7 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 
 #define PB_MAX_METHODS 4096
 
-static struct { uint32_t method, subch, count; } s_seen[PB_MAX_METHODS];
+static struct { uint32_t method, subch; } s_seen[PB_MAX_METHODS];
 static int s_seen_count;
 
 /* Parse health. An inventory is only worth reading if the walk stayed in step
@@ -45,6 +45,7 @@ static uint32_t s_tot_calls;
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
+extern int nv2a_pb_exec_run(uint32_t method, int repeat, const uint32_t *w, uint32_t n);
 extern void nv2a_pb_exec_report(void);
 
 /* One word to the executor. SET_TRANSFORM_CONSTANT words, the bulk of a
@@ -59,6 +60,11 @@ static void exec_word(uint32_t subch, uint32_t method, uint32_t param)
 }
 static int s_exec_enabled = -1;
 static int s_scan_enabled = -1;
+
+/* Around each nv2a_pb_scan_to_put, when set: begin 1 before the walk, 0 after
+ * it. The frame capture's (nv2a_pb_capture.c). */
+static void (*s_walk_hook)(int begin, uint32_t from_phys, uint32_t put_phys);
+void nv2a_pb_scan_set_walk_hook(void (*fn)(int, uint32_t, uint32_t)) { s_walk_hook = fn; }
 
 /* Clears the NV2A request bits (xbox_memory_layout.c); called every 256
  * words while executing, so kickoffs are answered mid-walk. */
@@ -78,19 +84,16 @@ static int pb_walk_enabled(void)
     return s_exec_enabled || s_scan_enabled;
 }
 
-/* Slot + 1 of each (subchannel, method) in s_seen. note() runs for every
- * pushbuffer word, so a linear search here was the executor's largest cost
- * (about 40% of its thread in X-Men Legends' levels). */
-static uint16_t s_seen_slot[8][0x2000 / 4];
+/* How often each (subchannel, method) came by. This runs for every pushbuffer
+ * word, so it is one counter and nothing else: a linear search here was the
+ * executor's largest cost (about 40% of its thread in X-Men Legends' levels),
+ * and a table of slots into s_seen was still a tenth of it in Tony Hawk's
+ * Underground's. 64 bits: at 20 million words a second, 32 wrap in minutes,
+ * and 0 means "never". */
+static uint64_t s_seen_n[8][0x2000 / 4];
 
-static void note(uint32_t subch, uint32_t method)
+static void note_first(uint32_t subch, uint32_t method)
 {
-    uint16_t *slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
-
-    if (*slot) {
-        s_seen[*slot - 1].count++;
-        return;
-    }
     if (s_seen_count >= PB_MAX_METHODS) {
         /* Silently dropping past the cap is how a truncated inventory reads as
          * "the title never does that" -- exactly the wrong conclusion when the
@@ -101,14 +104,50 @@ static void note(uint32_t subch, uint32_t method)
             fprintf(stderr, "[PB] method table full at %d -- inventory is"
                             " truncated\n", PB_MAX_METHODS);
         }
+        return;
     }
-    if (s_seen_count < PB_MAX_METHODS) {
-        s_seen[s_seen_count].method = method;
-        s_seen[s_seen_count].subch  = subch;
-        s_seen[s_seen_count].count  = 1;
-        s_seen_count++;
-        *slot = (uint16_t)s_seen_count;
+    s_seen[s_seen_count].method = method;
+    s_seen[s_seen_count].subch  = subch;
+    s_seen_count++;
+}
+
+static void note(uint32_t subch, uint32_t method, uint32_t times)
+{
+    uint64_t *n = &s_seen_n[subch & 7][(method & 0x1FFC) / 4];
+
+    if (!*n)
+        note_first(subch, method);
+    *n += times;
+}
+
+/* The n parameters of one method header, which lie in one piece at p. The
+ * executor takes the bulk packets whole (nv2a_pb_exec_run). */
+static void pb_params(uint32_t subch, uint32_t method, int noninc,
+                      const uint32_t *p, uint32_t n)
+{
+    uint32_t i;
+
+    if (s_exec_enabled && n > 1 && subch == 0
+            && nv2a_pb_exec_run(method, noninc, p, n)) {
+        if (noninc)
+            note(0, method, n);
+        else
+            for (i = 0; i < n; i++)
+                note(0, method + i * 4, 1);
+        return;
     }
+    for (i = 0; i < n; i++) {
+        uint32_t m = noninc ? method : method + i * 4;
+        note(subch, m, 1);
+        if (s_exec_enabled)
+            exec_word(subch, m, p[i]);
+    }
+}
+
+/* Whether the title has ever sent this method (nv2a_pb_exec_emit_state). */
+int nv2a_pb_scan_seen(uint32_t subch, uint32_t method)
+{
+    return s_seen_n[subch & 7][(method & 0x1FFC) / 4] != 0;
 }
 
 /* NV097 (Kelvin 3D class) methods worth naming. The point of the survey is to
@@ -181,8 +220,10 @@ void nv2a_pb_scan_report(void)
             s_tot_segments, s_tot_words, s_tot_jumps, s_tot_calls,
             s_tot_unknown, s_seen_count);
     for (i = 0; i < s_seen_count; i++)
-        fprintf(stderr, "  [PB]   subch %u  method 0x%04X  x%-6u %s\n",
-                s_seen[i].subch, s_seen[i].method, s_seen[i].count,
+        fprintf(stderr, "  [PB]   subch %u  method 0x%04X  x%-6llu %s\n",
+                s_seen[i].subch, s_seen[i].method,
+                (unsigned long long)s_seen_n[s_seen[i].subch & 7]
+                                            [(s_seen[i].method & 0x1FFC) / 4],
                 nv097_name(s_seen[i].method));
     fflush(stderr);
 }
@@ -295,7 +336,7 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
         uint32_t m = s_pend_noninc ? s_pend_method : s_pend_method + s_pend_i * 4;
         uint32_t param = *(const uint32_t *)(mem + (0x80000000u | s_get));
 
-        note(s_pend_subch, m);
+        note(s_pend_subch, m, 1);
         /* Same walk, two consumers: the survey counts, the executor
          * acts. Keeping them on one decode means they can never
          * disagree about what the stream said. */
@@ -521,14 +562,11 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
             uint32_t method =  w & 0x1FFCu;
             int noninc = (w & 0xE0000000u) == 0x40000000u;
 
-            for (uint32_t i = 0; i < count && va < end_va; i++) {
-                uint32_t m = noninc ? method : method + i * 4;
-                note(subch, m);
-                if (s_exec_enabled)
-                    exec_word(subch, m, *(const uint32_t *)(mem + va));
-                va += 4;
-                words++;
-            }
+            if (count > (end_va - va + 3) / 4)
+                count = (end_va - va + 3) / 4;
+            pb_params(subch, method, noninc, (const uint32_t *)(mem + va), count);
+            va += count * 4;
+            words += count;
             continue;
         }
         (*unknown)++;
@@ -570,6 +608,8 @@ uint32_t nv2a_pb_scan_to_put(uint32_t from_phys, uint32_t put_phys)
 
     if (!pb_walk_enabled())
         return put;
+    if (s_walk_hook)
+        s_walk_hook(1, va, put);
     prof = s_exec_enabled && nv2a_pb_exec_prof_on();
     if (prof)
         clock_gettime(CLOCK_MONOTONIC, &ts0);
@@ -620,13 +660,18 @@ uint32_t nv2a_pb_scan_to_put(uint32_t from_phys, uint32_t put_phys)
                 va = at;
                 break;
             }
-            for (uint32_t i = 0; i < count; i++) {
-                uint32_t m = noninc ? method : method + i * 4;
-                note(subch, m);
-                if (s_exec_enabled)
-                    exec_word(subch, m, *(const uint32_t *)(mem + (0x80000000u | va)));
-                va = (va + 4) & PB_PHYS_MASK;
-                words++;
+            if (va + count * 4u <= PB_PHYS_MASK) {
+                pb_params(subch, method, noninc,
+                          (const uint32_t *)(mem + (0x80000000u | va)), count);
+                va += count * 4u;
+                words += count;
+            } else {                    /* across the end of the address space */
+                for (uint32_t i = 0; i < count; i++) {
+                    pb_params(subch, noninc ? method : method + i * 4, noninc,
+                              (const uint32_t *)(mem + (0x80000000u | va)), 1);
+                    va = (va + 4) & PB_PHYS_MASK;
+                    words++;
+                }
             }
             unknown = 0;
             continue;
@@ -642,6 +687,8 @@ uint32_t nv2a_pb_scan_to_put(uint32_t from_phys, uint32_t put_phys)
         nv2a_pb_exec_prof_walk((uint64_t)(ts1.tv_sec - ts0.tv_sec) * 1000000000ull
                                + (uint64_t)(ts1.tv_nsec - ts0.tv_nsec));
     }
+    if (s_walk_hook)
+        s_walk_hook(0, va, put);
     return va;
 }
 
