@@ -83,7 +83,8 @@ void nv2a_pb_gl_stats(uint64_t *flips, uint32_t *w, uint32_t *h);
  * applies them at the next flip. */
 void  nv2a_pb_gl_set_scale(float scale);   /* internal scale; 0 = native */
 float nv2a_pb_gl_scale(void);              /* the scale in effect */
-float nv2a_pb_gl_native_scale(void);       /* desktop height / 480 */
+float nv2a_pb_gl_native_scale(void);       /* the picture filling the monitor / 480 */
+void  nv2a_pb_gl_set_display(int w, int h); /* the monitor's pixels: what native means */
 float nv2a_pb_gl_aspect(void);             /* presented aspect (4:3, 16:10, 16:9) */
 /* A new aspect, applied at the next flip: every surface is rebuilt at the
  * new width, as for a resolution change. Any thread. */

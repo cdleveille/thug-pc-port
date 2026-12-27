@@ -24,6 +24,7 @@ typedef struct {
     int   fps_limit;      /* 0 = off                                      THUG_FPS_LIMIT */
     int   aniso;          /* anisotropic filtering, 1 = off               THUG_ANISO */
     float aspect;         /* picture shape: 4/3, 16/10 or 16/9 (file: "16:9")  THUG_ASPECT */
+    int   aspect_auto;    /* the aspect follows the monitor (file: "auto") */
     int   fullscreen;     /* THUG_FULLSCREEN */
     int   show_fps;       /* small counter while the overlay is closed    THUG_SHOW_FPS */
     int   vblank_timing;  /* the original whole-vblank game timing        THUG_VBLANK_TIMING */
@@ -79,6 +80,13 @@ extern const int        thug_aspect_count;
 /* The aspect a text names ("16:10", "1.6"), snapped to the nearest offered
  * one; 0 for text that is no aspect. */
 float       thug_aspect_parse(const char *text);
+/* The offered aspect for a monitor of this size: the nearest, and 16:9 for an
+ * ultrawide or an upright one. */
+float       thug_aspect_for_display(int w, int h);
+/* What the monitor asks for: taken now if the aspect is automatic, and
+ * whenever it is made so (thug_settings_aspect_auto, "Restore defaults"). */
+void        thug_settings_set_display_aspect(float aspect);
+void        thug_settings_aspect_auto(void);
 /* The name of the offered aspect nearest to a value. */
 const char *thug_aspect_name(float value);
 /* Wider than 4:3: the game runs its own widescreen mode (HUD, menus). */

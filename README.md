@@ -50,7 +50,7 @@ another file, `THUG_LOG=-` keeps it on stderr.
 
 In game, **F1** (or **L3 + R3**, both sticks clicked, on a pad) opens the settings
 overlay:
-- **Display:** aspect ratio (4:3, 16:10 or 16:9; the field of view widens
+- **Display:** aspect ratio (your monitor's, or 4:3, 16:10 or 16:9; the field of view widens
   to fit), resolution (common sizes for the chosen aspect, or native),
   antialiasing (2x, 4x or 8x MSAA), smooth text and icons (the game's
   640x480-era text, icons and logos enlarged with xBR, so their outlines are
@@ -96,10 +96,10 @@ The variables below override the saved settings for one run.
 | Shift+F10 | Record a glitch that comes and goes: every frame of the next two seconds to `captures/<time>-rec/` (about 1.4 GB at 1080p; the game slows while it writes) |
 | `THUG_FULLSCREEN=1` | Start fullscreen |
 | `THUG_X11=1` | Linux: run on X11 (XWayland on a Wayland desktop) instead of Wayland. `SDL_VIDEODRIVER` overrides it |
-| `THUG_ASPECT=<ratio>` | Aspect ratio: `16:9` (default), `16:10` or `4:3`. The game's field of view follows (Hor+); switching between 4:3 and a wide ratio changes the menu and HUD layout at the next start. `THUG_WIDESCREEN=0` still means 4:3 |
-| `THUG_RES_SCALE=<x>` | Internal resolution, as a multiple of 480 lines (default 2.25: 1920x1080 at 16:9; 0 = your desktop's height) |
+| `THUG_ASPECT=<ratio>` | Aspect ratio: `auto` (default: your monitor's, and 16:9 on an ultrawide), `16:9`, `16:10` or `4:3`. The game's field of view follows (Hor+); switching between 4:3 and a wide ratio changes the menu and HUD layout at the next start. `THUG_WIDESCREEN=0` still means 4:3 |
+| `THUG_RES_SCALE=<x>` | Internal resolution, as a multiple of 480 lines (default 0 = native, the size of the monitor the game is on; 2.25 is 1920x1080 at 16:9) |
 | `THUG_VSYNC=0` | Don't wait for the display |
-| `THUG_FPS_LIMIT=<n>` | Cap the frame rate (default 60; 0 = off) |
+| `THUG_FPS_LIMIT=<n>` | Cap the frame rate (default 0 = off; vsync still holds it to the display) |
 | `THUG_SHOW_FPS=1` | FPS counter in the corner |
 | `THUG_ANISO=<n>` | Anisotropic filtering (default 16) |
 | `THUG_MSAA=<n>` | Antialiasing: 1 (off), 2, 4 (default) or 8 samples |

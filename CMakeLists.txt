@@ -161,6 +161,7 @@ add_executable(thug
     src/gpu/ps_glsl.c
     src/gpu/xbr.c
     src/host/controls.c
+    src/host/display.c
     src/host/game_data.c
     src/host/host_sleep.c
     src/host/host_window.c
@@ -298,6 +299,14 @@ if(NOT MSVC)
     target_link_libraries(thug-xbr-test PRIVATE m)
 endif()
 add_test(NAME xbr COMMAND thug-xbr-test)
+
+# The settings file and the automatic aspect ratio (src/ui/settings.c).
+add_executable(thug-settings-test tests/settings_test.c src/ui/settings.c)
+target_include_directories(thug-settings-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ui)
+if(NOT MSVC)
+    target_link_libraries(thug-settings-test PRIVATE m)
+endif()
+add_test(NAME settings COMMAND thug-settings-test ${CMAKE_CURRENT_BINARY_DIR}/settings-test)
 
 # The pixel stage's shaders (src/gpu/gl_programs.c, ps_glsl.c) against each
 # other and the toolkit's combiner on the CPU. Skipped without an OpenGL 3.3

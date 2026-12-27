@@ -477,7 +477,7 @@ static void draw_settings(const Nv2aGlFrameInfo &fi, int dw, int dh)
     ImGui::SetNextWindowPos(ImVec2((float)dw * 0.5f, (float)dh * 0.5f), ImGuiCond_Always,
                             ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 30.0f, 0.0f), ImGuiCond_Always);
-    if (!ImGui::Begin("Tony Hawk's Underground  -  settings", NULL,
+    if (!ImGui::Begin("Tony Hawk's Underground  -  Settings", NULL,
                       ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings
                       | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::End();
@@ -491,19 +491,25 @@ static void draw_settings(const Nv2aGlFrameInfo &fi, int dw, int dh)
         char cur[32];
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Aspect ratio");
-        help_marker("The shape of the picture. Pick your display's: 16:9 for most "
-                    "monitors and TVs, 16:10 for many laptops, 4:3 for the "
-                    "original. The field of view widens to fit: the same view up "
+        help_marker("The shape of the picture. Auto takes your monitor's: 16:9 for "
+                    "most monitors and TVs (and for ultrawide ones), 16:10 for "
+                    "many laptops, 4:3 for the original. The field of view widens to fit: the same view up "
                     "and down, more at the sides. In 16:9 and 16:10 the menus and "
                     "HUD use the game's own widescreen layout.");
         ImGui::SameLine(label_w);
         ImGui::SetNextItemWidth(-1);
-        snprintf(cur, sizeof cur, "%s", thug_aspect_name(S.aspect));
+        snprintf(cur, sizeof cur, S.aspect_auto ? "Auto  (%s)" : "%s", thug_aspect_name(S.aspect));
         if (ImGui::BeginCombo("##aspect", cur)) {
+            if (ImGui::Selectable("Auto", S.aspect_auto != 0) && !S.aspect_auto) {
+                thug_settings_aspect_auto();
+                nv2a_pb_gl_set_aspect(S.aspect);
+                aspect = S.aspect;
+            }
             for (int i = 0; i < thug_aspect_count; i++) {
                 const ThugAspect &a = thug_aspects[i];
-                bool sel = fabsf(S.aspect - a.value) < 0.01f;
+                bool sel = !S.aspect_auto && fabsf(S.aspect - a.value) < 0.01f;
                 if (ImGui::Selectable(a.name, sel) && !sel) {
+                    S.aspect_auto = 0;
                     S.aspect = a.value;
                     nv2a_pb_gl_set_aspect(a.value);
                     aspect = a.value;
@@ -550,7 +556,7 @@ static void draw_settings(const Nv2aGlFrameInfo &fi, int dw, int dh)
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Resolution");
         help_marker("The size the game is drawn at, before it is scaled to the "
-                    "window. Native matches your display's height. Higher is "
+                    "window. Native matches the monitor the game is on. Higher is "
                     "sharper and costs more; 480 lines is the original.");
         ImGui::SameLine(label_w);
         ImGui::SetNextItemWidth(-1);
@@ -640,7 +646,7 @@ static void draw_settings(const Nv2aGlFrameInfo &fi, int dw, int dh)
         }
     }
     {
-        static const int k_limits[] = { 0, 30, 60, 75, 120, 144, 165, 240 };
+        static const int k_limits[] = { 0, 30, 60, 75, 90, 120, 144, 165, 180, 240 };
         char cur[32];
         int lim = nv2a_pb_gl_fps_limit();
         ImGui::AlignTextToFramePadding();

@@ -61,6 +61,7 @@ shows something, the game's own code put it there.
 | `src/host/game_data.c` | Finding the game directory, the XBE check, the XDVDFS reader and unpacking; no SDL, shared with `thug-extract` |
 | `src/host/restart.c` | The overlay's "Restart to apply changes": the process execs itself (same PID) with the arguments and environment it was started with, its descriptors closed and stdio handed back so the new run sets up its own log; on Windows `CreateProcessW` with the same, then this process ends |
 | `src/host/controls.c` | The keyboard's menu bindings (Enter/Space A, Backspace/Tab B, WASD left stick, arrows D-pad; Esc START while skating and B in the menus, from the game's current level and `GameIsPaused`), through the toolkit's keyboard layer and its binding layers |
+| `src/host/display.c` | The monitor the game is on, in real pixels (SDL2 gives a scaled Wayland desktop's size otherwise): native resolution, and `aspect_ratio = auto`, settled before the game reads the widescreen flag |
 | `src/host/window_icon.c` | The window icon (`thug.png`, embedded at build time by `scripts/embed_icon.py`) and the app ID `thug-pc-port` |
 | `src/tools/thug_extract.c` | `build/bin/thug-extract`: the same check and unpack as a command, for `scripts/build.sh` (lifting needs `default.xbe` before the game can be built) |
 | `src/host/replay.c` | `THUG_REPLAY`: draws captured frames instead of booting, and times them (Workflow, "Measuring") |
@@ -255,8 +256,10 @@ check them with a visible run and a screenshot. `THUG_OVERLAY_OPEN=1`
 starts with the F1 overlay open (for screenshots). The player's settings live
 in `~/.config/thug-pc-port/settings.ini` and are loaded by every run, so a
 test that depends on one should set its `THUG_*` variable explicitly. The
-defaults (`src/ui/settings.c`) are 1080 lines (`THUG_RES_SCALE=2.25`), 4x
-MSAA, smooth text and icons and a 60 fps cap, headless too: a benchmark sets `THUG_FPS_LIMIT=0`, and
+defaults (`src/ui/settings.c`) are the monitor's native resolution and
+aspect (headless: 1080 lines at 16:9, `THUG_RES_SCALE=2.25`), 4x
+MSAA, smooth text and icons, vsync and no frame cap. Nothing paces a headless run, so one that
+should run at the console's rate sets `THUG_FPS_LIMIT=60`; a benchmark sets `THUG_FPS_LIMIT=0`, and
 a diagnosis run that wants small dumps sets `THUG_RES_SCALE=1`. A test that
 must not touch the player's files points `XDG_CONFIG_HOME`,
 `XDG_STATE_HOME`, `XDG_DATA_HOME` and `RECOMP_SAVE_DIR` at scratch folders:

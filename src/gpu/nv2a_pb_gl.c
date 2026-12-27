@@ -67,6 +67,7 @@
 #include <SDL.h>
 #include <pthread.h>
 
+#include "../host/display.h"            /* [thug] the monitor's size */
 #include "xbr.h"                       /* [thug] smooth text and icons */
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
@@ -120,7 +121,7 @@ static volatile float s_req_scale = -1.0f;   /* pending internal scale, <0: none
 static volatile float s_req_aspect = 0.0f;   /* [thug] pending aspect, 0: none */
 static volatile int   s_req_vsync = -1;      /* pending vsync, -1: none */
 static volatile int   s_fps_limit;           /* 0: off */
-static float          s_native_scale = 1.0f; /* desktop height / 480 */
+static volatile int   s_disp_w, s_disp_h;    /* the monitor, in pixels; 0: unknown */
 static void         (*s_overlay)(int dw, int dh);
 /* Frame pacing as presented: the last FRAME_HIST flip intervals in ms. */
 #define FRAME_HIST 240
@@ -3854,6 +3855,20 @@ double nv2a_pb_gl_measure_gpu(void (*pass)(void), int n)
     return (double)ns[n / 2] / 1e6;
 }
 
+/* [thug] The scale at which a picture of this aspect fills the monitor: its
+ * height, or less where the width is what limits it (5:4, 3:2, upright).
+ * 1080 lines with no monitor to ask (headless). */
+static float native_scale(float aspect)
+{
+    float w = (float)s_disp_w, h = (float)s_disp_h;
+
+    if (w <= 0.0f || h <= 0.0f)
+        return 1080.0f / 480.0f;
+    if (h * aspect > w + 1.0f)
+        h = w / aspect;
+    return h / 480.0f;
+}
+
 /* [thug] Settings changed from another thread, applied here. */
 static void apply_requests(void)
 {
@@ -3891,14 +3906,14 @@ static void apply_requests(void)
             if (a != s_aspect) {
                 s_aspect = a;
                 if (sc < 0.0f)
-                    sc = s_scale;     /* re-derive the x scale below */
+                    sc = g_thug_settings.res_scale > 0.0f ? s_scale : 0.0f;   /* re-derive below */
                 s_scale = -1.0f;      /* ...even at the same height */
             }
         }
         if (sc >= 0.0f) {
             s_req_scale = -1.0f;
             if (sc == 0.0f)
-                sc = s_native_scale;
+                sc = native_scale(s_aspect);
             if (sc < 1.0f) sc = 1.0f;
             if (sc > 8.0f) sc = 8.0f;
             if (sc != s_scale) {
@@ -4177,8 +4192,15 @@ void nv2a_pb_gl_drawable_changed(void)
 
 void nv2a_pb_gl_set_scale(float sc) { s_req_scale = sc < 0.0f ? 0.0f : sc; }
 float nv2a_pb_gl_scale(void) { return s_scale; }
-float nv2a_pb_gl_native_scale(void) { return s_native_scale; }
 float nv2a_pb_gl_aspect(void) { return s_req_aspect > 0.0f ? s_req_aspect : s_aspect; }
+float nv2a_pb_gl_native_scale(void) { return native_scale(nv2a_pb_gl_aspect()); }
+void nv2a_pb_gl_set_display(int w, int h)
+{
+    s_disp_w = w;
+    s_disp_h = h;
+    if (g_thug_settings.res_scale <= 0.0f)
+        s_req_scale = 0.0f;
+}
 void nv2a_pb_gl_set_aspect(float a)
 {
     if (a >= 1.0f && a <= 3.0f)
@@ -4339,28 +4361,30 @@ int nv2a_pb_gl_init(void)
     SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
 
     /* [thug] Internal resolution: THUG_RES_SCALE=<x> times the game's
-     * 640x480, or by default whatever fills the desktop's height, so a
+     * 640x480, or by default whatever fills the monitor, so a
      * fullscreen window shows the frame 1:1. Every surface scales with it. */
     {
-        SDL_DisplayMode dm;
-        float sc = 1.0f;
-        if (s_visible && SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.h > 0)
-            s_native_scale = (float)dm.h / 480.0f;
+        float sc;
+        int dw, dh;
+        if (s_visible && thug_display_pixels(thug_display_start(), &dw, &dh)) {
+            s_disp_w = dw;
+            s_disp_h = dh;
+        }
+        /* The picture's shape (aspect_ratio, THUG_ASPECT): the title renders
+         * anamorphic into its 640x480 surfaces, so the x axis gets the extra
+         * resolution. 4:3 when nothing says otherwise. */
+        if (g_thug_settings.aspect >= 1.0f && g_thug_settings.aspect <= 3.0f)
+            s_aspect = g_thug_settings.aspect;
         e = getenv("THUG_RES_SCALE");
         if (e && *e && atof(e) > 0.0)
             sc = (float)atof(e);
         else
-            sc = s_native_scale;      /* 1 when headless */
+            sc = native_scale(s_aspect);
         if (!(sc >= 1.0f))
             sc = 1.0f;
         if (sc > 8.0f)
             sc = 8.0f;
         s_scale = sc;
-        /* [thug] The picture's shape (aspect_ratio, THUG_ASPECT): the title
-         * renders anamorphic into its 640x480 surfaces, so the x axis gets
-         * the extra resolution. 4:3 when nothing says otherwise. */
-        if (g_thug_settings.aspect >= 1.0f && g_thug_settings.aspect <= 3.0f)
-            s_aspect = g_thug_settings.aspect;
         s_scale_y = sc;
         s_scale_x = sc * s_aspect / (4.0f / 3.0f);
     }

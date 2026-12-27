@@ -22,15 +22,16 @@
 #define setenv_once(n, v) ((void)setenv((n), (v), 0))
 #endif
 
-/* The owner's choice (2026-11-11): 1920x1080 at 16:9, vsync, a 60 fps cap,
- * 16x anisotropic filtering and 4x MSAA, smooth text and icons, everything
- * else as the game was. */
+/* The owner's choice (2026-11-11; no frame cap and the monitor's own
+ * resolution and shape since 2026-12-27): native resolution, vsync, 16x anisotropic
+ * filtering and 4x MSAA, smooth text and icons, everything else as the game was. */
 #define THUG_SETTINGS_DEFAULTS {                                  \
-    2.25f,  /* res_scale: 1080 lines (1920x1080 at 16:9) */         \
+    0.0f,   /* res_scale: native */                                 \
     1,      /* vsync */                                             \
-    60,     /* fps_limit */                                         \
+    0,      /* fps_limit: off */                                    \
     16,     /* aniso */                                             \
-    16.0f / 9.0f,  /* aspect */                                     \
+    16.0f / 9.0f,  /* aspect, until the monitor is known */         \
+    1,      /* aspect_auto */                                       \
     0,      /* fullscreen */                                        \
     0,      /* show_fps */                                          \
     0,      /* vblank_timing */                                     \
@@ -54,6 +55,7 @@ void xbox_InputSetRumbleScale(float scale);
 void xbox_ApuSetVolume(float gain);
 
 static volatile int s_focused = 1;
+static float s_display_aspect = 16.0f / 9.0f;
 
 void thug_settings_reset(void)
 {
@@ -61,6 +63,7 @@ void thug_settings_reset(void)
     ThugSettings keep;
     memcpy(&keep, (const void *)&g_thug_settings, sizeof keep);
     memcpy((void *)&g_thug_settings, &d, sizeof d);
+    g_thug_settings.aspect = s_display_aspect;
     g_thug_settings.fullscreen = keep.fullscreen;
     g_thug_settings.window_w = keep.window_w;
     g_thug_settings.window_h = keep.window_h;
@@ -118,6 +121,26 @@ float thug_aspect_parse(const char *text)
     if (!(v >= 1.0f && v <= 3.0f))
         return 0.0f;
     return aspect_nearest(v)->value;
+}
+
+float thug_aspect_for_display(int w, int h)
+{
+    if (w <= 0 || h <= 0 || w < h)
+        return 16.0f / 9.0f;
+    return aspect_nearest((float)w / (float)h)->value;
+}
+
+void thug_settings_set_display_aspect(float aspect)
+{
+    s_display_aspect = aspect;
+    if (g_thug_settings.aspect_auto)
+        g_thug_settings.aspect = aspect;
+}
+
+void thug_settings_aspect_auto(void)
+{
+    g_thug_settings.aspect_auto = 1;
+    g_thug_settings.aspect = s_display_aspect;
 }
 
 const char *thug_aspect_name(float value)
@@ -198,8 +221,12 @@ static void set_from_text(const Item *it, const char *v)
         break;
     case T_ASPECT: {
         float a = thug_aspect_parse(v);
-        if (a > 0.0f)                       /* text that is no aspect: kept */
+        if (!strcmp(v, "auto")) {
+            thug_settings_aspect_auto();
+        } else if (a > 0.0f) {              /* text that is no aspect: kept */
             *(volatile float *)it->field = a;
+            g_thug_settings.aspect_auto = 0;
+        }
         break;
     }
     default:
@@ -215,7 +242,8 @@ static void format_value(const Item *it, char *buf, size_t n)
         snprintf(buf, n, "%g", (double)*(volatile float *)it->field);
         break;
     case T_ASPECT:
-        snprintf(buf, n, "%s", thug_aspect_name(*(volatile float *)it->field));
+        snprintf(buf, n, "%s", g_thug_settings.aspect_auto ? "auto"
+                                : thug_aspect_name(*(volatile float *)it->field));
         break;
     default:
         snprintf(buf, n, "%d", *(volatile int *)it->field);
@@ -262,12 +290,16 @@ void thug_settings_load(void)
         }
         fclose(f);
     }
-    if (!have_aspect && old_ws > 0.0f)
+    if (!have_aspect && old_ws > 0.0f) {
         g_thug_settings.aspect = old_ws;
+        g_thug_settings.aspect_auto = 0;
+    }
     {
         const char *e = getenv("THUG_WIDESCREEN");
-        if (e && *e && !(getenv("THUG_ASPECT") && *getenv("THUG_ASPECT")))
+        if (e && *e && !(getenv("THUG_ASPECT") && *getenv("THUG_ASPECT"))) {
             g_thug_settings.aspect = widescreen_aspect(e);
+            g_thug_settings.aspect_auto = 0;
+        }
     }
     /* The environment wins for this run; otherwise export the file's value
      * for the code that reads the variable at start-up. */

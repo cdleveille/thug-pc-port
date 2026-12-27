@@ -24,8 +24,9 @@ It has not been played by hand yet: see the owner checklist below.
   screenshots or F10 captures), and decide on defaults. They **commit and
   push themselves** (SSH-signed commits): don't commit; when a change is
   ready, say which files to add.
-- **Defaults the owner chose** (`src/ui/settings.c`): 16:9, 1920x1080,
-  windowed, vsync on, a 60 fps cap, 16x anisotropic filtering, 4x MSAA,
+- **Defaults the owner chose** (`src/ui/settings.c`): the monitor's
+  aspect ratio (16:9 on an ultrawide) and native resolution,
+  windowed, vsync on, no frame cap, 16x anisotropic filtering, 4x MSAA,
   smooth text and icons on, volume and vibration at 100%. Escape is START
   while skating and B in menus; L3+R3 or F1 opens the overlay.
 - **Not in git:** the disc image and its unpacked files (`game/`), and the

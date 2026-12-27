@@ -32,6 +32,7 @@
 #include <unistd.h>
 #endif
 
+#include "display.h"
 #include "host_window.h"
 #include "controls.h"
 #include "restart.h"
@@ -242,6 +243,9 @@ int thug_host_window_main(int (*guest_main)(void))
                         nv2a_pb_gl_drawable_changed();
                         thug_overlay_window_resized(win);
                     }
+                    /* Shown, moved, resized or entered another monitor: the
+                     * native resolution is that of the one it is on. */
+                    thug_display_follow(win);
                     if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED
                             || ev.window.event == SDL_WINDOWEVENT_MOVED
                             || ev.window.event == SDL_WINDOWEVENT_MAXIMIZED

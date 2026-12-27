@@ -59,6 +59,7 @@
 #include "host/launch.h"
 #include "host/prof_sampler.h"
 #include "host/replay.h"
+#include "host/display.h"
 #include "host/restart.h"
 #include "ui/settings.h"
 
@@ -462,6 +463,7 @@ int main(int argc, char **argv)
     /* The player's saved settings (F1 overlay), exported as the THUG_*
      * variables the rest of start-up reads; a variable already set wins. */
     thug_settings_load();
+    thug_display_detect_aspect();        /* aspect_ratio = auto: the monitor's */
     thug_set_default_env();
     thug_settings_apply_audio_input();   /* master volume, vibration strength */
     thug_keyboard_controls_install();    /* Enter/Space A, Esc START or B, ... */
