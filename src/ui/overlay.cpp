@@ -799,6 +799,17 @@ static void draw_settings(const Nv2aGlFrameInfo &fi, int dw, int dh)
             S.vblank_timing = vt;
     }
     {
+        bool fp = S.far_peds != 0;
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Distant people");
+        help_marker("The Xbox game stops most pedestrians 80 feet from the camera "
+                    "and hides them at 150. On, they are drawn and keep moving at "
+                    "any distance. Off is the original.");
+        ImGui::SameLine(label_w);
+        if (ImGui::Checkbox("##farpeds", &fp))
+            S.far_peds = fp;
+    }
+    {
         bool sf = S.show_fps != 0;
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("FPS counter");

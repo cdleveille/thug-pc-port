@@ -61,7 +61,9 @@ overlay:
   scales X11 programs itself).
 - **Audio:** volume, and muting while the window is in the background.
 - **Controller:** vibration strength.
-- **Game:** the original 60 Hz timing, an FPS counter.
+- **Game:** the original 60 Hz timing, distant people (pedestrians are drawn
+  and keep moving at any distance; the Xbox game hides most of them at 150
+  feet), an FPS counter.
 - Live performance figures, and **Restore defaults**.
 
 Changes apply at once, except a switch between 4:3 and a widescreen aspect
@@ -102,6 +104,7 @@ The variables below override the saved settings for one run.
 | `THUG_ANISO=<n>` | Anisotropic filtering (default 16) |
 | `THUG_MSAA=<n>` | Antialiasing: 1 (off), 2, 4 (default) or 8 samples |
 | `THUG_UI_UPSCALE=0` | Text, icons and logos with plain filtering, as before "Smooth text and icons" (default 1, on) |
+| `THUG_FAR_PEDS=0` | Pedestrians stop and vanish at the Xbox game's distances (default 1: drawn and moving at any distance) |
 | `THUG_BRIGHTNESS=<b>` | Gamma on the final image, 0.5 to 2 (default 1) |
 | `THUG_VOLUME=<n>` | Master volume, 0 to 100 (default 100) |
 | `THUG_MUTE_UNFOCUSED=1` | Silent while the window is in the background |

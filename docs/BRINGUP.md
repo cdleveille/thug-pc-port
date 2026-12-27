@@ -32,6 +32,25 @@ the next step. Record failures here as well as successes.
 
 ## Log
 
+### 2026-12-27: pedestrians at any distance
+
+- **Owner request:** people are only visible close by; can the port afford
+  them at any distance?
+- **Cause:** the game's own data, not the port. Most pedestrians stop at 80
+  feet from the camera and are hidden at 150 (NOTES, "Object distances").
+- **Changed:** `sub_0004CF40` replaced (OVERRIDES); "Distant people" in the
+  overlay, `THUG_FAR_PEDS`, on by default. They stay awake as well, or they
+  would stand frozen in the distance.
+- **Measured** (New Jersey, free skate, headless 1080p, uncapped, one fixed
+  view, the setting switched back and forth three times): 5.29 ms a frame off,
+  5.33 on, less than the noise; 2,254 draws and 2,266. Of the level's 18
+  pedestrians 11 slept with it off, none with it on. With it off, the same
+  ones sleep as in the build before.
+- **Not looked at:** other levels (up to about 40 pedestrians; only New Jersey
+  is unlocked in a fresh save), and story goals. Pedestrians now walk about
+  while the player is away, which the console's did not.
+  - [ ] Playtest: story goals with people in them, a busy level (Manhattan).
+
 ### 2026-12-26: things that ran too fast at high frame rates
 
 - **Owner report:** a smooth 240 fps nearly everywhere, but the pause menu's

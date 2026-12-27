@@ -629,6 +629,96 @@ void sub_0008F860(void)
     g_esp += 4;
 }
 
+/* A named component of a game object (Neversoft's CCompositeObject), or 0. */
+static uint32_t object_component(uint32_t object, uint32_t name)
+{
+    uint32_t c = MEM32(object + 0xF0);
+
+    while (c && MEM32(c + 4) != name)
+        c = MEM32(c + 0x10);
+    return c;
+}
+
+/* Puts to sleep, stops animating and hides what is far from the camera
+ * (Neversoft's CSuspendComponent), once a frame. A level gives each object the
+ * distances; most pedestrians stop at 80 feet and vanish at 150, which the
+ * console needed. Everything here and after goes by the squared distance at
+ * +0x24: the model's visibility (sub_0004CD00), whether the skeleton is
+ * animated and how often (sub_0004CBA0), and the sleep flag at +0x30.
+ *
+ * With "Distant people" on (THUG_FAR_PEDS, the overlay), a pedestrian counts
+ * as no further than the distance up to which it animates, and never sleeps:
+ * it is drawn, walks and is animated anywhere, beyond 800 units on every
+ * second frame as the game has it there. A pedestrian is what has the "avoid"
+ * component: ped.qb gives it to every one, and to nothing else (some have no
+ * "pedlogic"). Everything else, and everything with
+ * the setting off, is as the original.
+ *
+ * Original: cdecl, no arguments, plain `ret`. */
+void sub_0004CF40(void)
+{
+    void sub_0002D220(void);    /* a component list's head: thiscall (name) */
+    void sub_0002C000(void);    /* suspends an object or wakes it: thiscall (bool) */
+    void sub_00089A10(void);    /* shows a model or hides it: thiscall (bool) */
+    void sub_0004CD00(void);    /* the model's visibility: thiscall () */
+    const uint32_t camera = MEM32(0x2FCD68) + 0x414;
+    const int far_peds = g_thug_settings.far_peds;
+    uint32_t c;
+
+    g_ecx = MEM32(0x247710);
+    PUSH32(g_esp, 0xCE0CA665u);         /* "suspend" */
+    PUSH32(g_esp, 0x0004CF5Fu);
+    sub_0002D220();
+    for (c = g_eax; c; c = MEM32(c + 0x14)) {
+        const uint32_t object = MEM32(c + 0xC);
+        uint32_t model;
+
+        MEMF(c + 0x24) = 0.0f;
+        MEM8(c + 0x30) = 0;
+        MEM32(c + 0x28) = 0;            /* the original counts it down on the spot */
+        if (!MEM8(camera) && !MEM8(c + 0x18)) {
+            if (MEM32(c + 0x44)) {
+                MEM32(c + 0x44)--;
+            } else {
+                const float x = MEMF(object + 0x40) - MEMF(camera + 4);
+                const float y = MEMF(object + 0x44) - MEMF(camera + 8);
+                const float z = MEMF(object + 0x48) - MEMF(camera + 0xC);
+                float d2 = z * z + y * y + x * x;
+
+                if (far_peds && object_component(object, 0x6EB050EDu)) { /* "avoid" */
+                    const float awake = MEMF(c + 0x34) * MEMF(c + 0x34);
+
+                    if (d2 > awake)
+                        d2 = awake;
+                } else if (d2 > MEMF(c + 0x20)) {
+                    MEM8(c + 0x30) = 1;
+                }
+                MEMF(c + 0x24) = d2;
+            }
+        }
+        if (MEM8(c + 0x30) != ((MEM32(object + 0xF4) >> 1) & 1)) {
+            g_ecx = object;
+            PUSH32(g_esp, MEM8(c + 0x30) ? 1u : 0u);
+            PUSH32(g_esp, 0x0004D01Eu);
+            sub_0002C000();
+        }
+        model = MEM32(c + 0x2C);
+        if (!model)
+            continue;
+        if (!MEM32(c + 0x44)) {
+            g_ecx = c;
+            PUSH32(g_esp, 0x0004D044u);
+            sub_0004CD00();
+        } else if (MEM32(model + 0x208)) {
+            g_ecx = MEM32(model + 0x208);
+            PUSH32(g_esp, 1);
+            PUSH32(g_esp, 0x0004D03Bu);
+            sub_00089A10();
+        }
+    }
+    g_esp += 4;                         /* `ret` */
+}
+
 /* ── Manual function overrides ─────────────────────────────── */
 
 /*
