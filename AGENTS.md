@@ -219,7 +219,10 @@ comes and goes, which two frames can miss. The presented surface is THUG's
 `THUG_GL_RT_RAW_ALPHA=1` samples such targets' stored alpha instead of 1 (an
 A/B switch). The reset transition's trail is skipped on the owner's request
 (`is_trail_composite`, a `[PBGL] ... trail skipped` line each time);
-`THUG_GL_KEEP_TRAILS=1` draws it as the game asks. Each render target owns
+`THUG_GL_KEEP_TRAILS=1` draws it as the game asks. The see-through parts of
+people's hair do not write depth (`shadow_pass`, `soft_edges`);
+`THUG_GL_HAIR_FRINGE=1` lets them, as the game asks (A/B; with
+`THUG_GL_RAW=0` only the first applies). Each render target owns
 its depth buffer; a clear of a zeta surface reaches every target that last
 drew with it (`THUG_GL_ZETA_LOG=1` reports those), but depth contents are not
 shared between targets. Captures log clears and each draw's zeta. The renderer also logs the first few bump-env stage set-ups

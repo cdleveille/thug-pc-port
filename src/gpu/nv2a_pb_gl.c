@@ -1804,6 +1804,71 @@ static void screen_offset(const Nv2aSurface *s, float *ox, float *oy)
     }
 }
 
+/* [thug] The pale fringe around people's hair, two causes. People are drawn
+ * after the sky but before the world's blended pass, which in places includes
+ * the road and the ground. Hair pixels that write depth without covering what
+ * is behind them make that pass fail there, and the sky shows through.
+ * THUG_GL_HAIR_FRINGE=1 draws both as the game asks (A/B). */
+static int hair_fringe_kept(void)
+{
+    static int keep = -1;
+
+    if (keep < 0)
+        keep = getenv("THUG_GL_HAIR_FRINGE") != NULL;
+    return keep;
+}
+
+/* The first: the pass that darkens a surface by the shadow map, the same
+ * geometry again, blended ZERO, SRC_COLOR. The game turns depth writes off for
+ * it on most of the world but not on people, and it samples no texture but the
+ * shadow map, so the empty parts of a hair card write depth. The surface's own
+ * pass has written the depth that matters, so this one never needs to. */
+static int shadow_pass(const Nv2aRenderState *rs)
+{
+    return rs->blend_enable && rs->blend_src == 0x0000 && rs->blend_dst == 0x0300
+        && rs->depth_test_enable && rs->depth_func == 0x0203 && !hair_fringe_kept();
+}
+
+/* The second: the soft part of the hair itself, which passes a low alpha test
+ * (0x10 of 255). Such a batch is drawn twice: what is at least half opaque as
+ * the game asks, then the rest without depth writes, so that a background
+ * drawn later still fills in behind it. LESS keeps the second draw off what
+ * the first one drew. People only: they are what a skinning program draws. */
+static int s_skinned;                 /* the batch in hand comes from one */
+
+static int program_is_skinning(const Nv2aVsKey *k)
+{
+    uint32_t i;
+
+    if (k->program)
+        for (i = 0; i < k->count; i++)
+            if (((k->code[i][1] >> 21) & 0xFu) == 13)   /* ARL: picks a bone */
+                return 1;
+    return 0;
+}
+
+static int soft_edges(const Nv2aRenderState *rs)
+{
+    return s_skinned && s_ub_draw.alpha_test && !s_no_depth && !s_no_blend
+        && rs->blend_enable && rs->blend_src == 0x0302 && rs->blend_dst == 0x0303
+        && rs->depth_test_enable && rs->depth_write && rs->depth_func == 0x0203
+        && (rs->alpha_func == 0x0204 || rs->alpha_func == 0x0206)
+        && (rs->alpha_ref & 0xFF) < 0x80 && !hair_fringe_kept();
+}
+
+/* Around the two draws: step 0 before the first, 1 between, 2 after. */
+static void soft_step(const Nv2aRenderState *rs, int step)
+{
+    s_ub_draw.alpha_ref = step == 0 ? 128.0f / 255.0f
+                                    : (float)(rs->alpha_ref & 0xFF) / 255.0f;
+    if (step) {
+        glDepthMask(step == 1 ? GL_FALSE : GL_TRUE);
+        glDepthFunc(step == 1 ? 0x0201 : rs->depth_func);
+    }
+    if (step < 2)
+        ub_sync();
+}
+
 static void apply_state(const Nv2aRenderState *rs, const Nv2aSurface *s,
                         uint32_t frame)
 {
@@ -1864,7 +1929,7 @@ static void apply_state(const Nv2aRenderState *rs, const Nv2aSurface *s,
         if (rs->depth_test_enable) glEnable(GL_DEPTH_TEST);
         else glDisable(GL_DEPTH_TEST);
         glDepthFunc(rs->depth_func ? rs->depth_func : 0x207);
-        glDepthMask(rs->depth_write ? GL_TRUE : GL_FALSE);
+        glDepthMask(rs->depth_write && !shadow_pass(rs) ? GL_TRUE : GL_FALSE);
     }
 
     s_ub_draw.alpha_test = (rs->alpha_test_enable && !s_no_alpha) ? 1 : 0;
@@ -2562,7 +2627,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     GlTarget *t;
     size_t need, out;
     uint32_t i, dropped = 0;
-    int probe_drew = 0;
+    int probe_drew = 0, soft;
     /* A shader for this pixel setup and vertices from here is worth making,
      * unless the batch will not come this way for long. */
     unsigned plain_wanted = !s_raw_waits;
@@ -2697,10 +2762,20 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         s_vbo_head = ioff + ((out * isz + 3) & ~(size_t)3);
         draw_bind_stages(b, 0);
         pb_use(pb_program(PB_VERTEX_PLAIN, s_pixel_now, plain_wanted));
-        ub_sync();
-        glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)out,
-                                 wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
-                                 (const void *)(uintptr_t)ioff, s_draw_first);
+        soft = soft_edges(b->state);
+        if (soft)
+            soft_step(b->state, 0);
+        else
+            ub_sync();
+        for (k = 0; k <= (uint32_t)soft; k++) {
+            if (k)
+                soft_step(b->state, 1);
+            glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)out,
+                                     wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                                     (const void *)(uintptr_t)ioff, s_draw_first);
+        }
+        if (soft)
+            soft_step(b->state, 2);
         draw_done(s, t, (uint32_t)(out / 3), probe_drew);
         return;
     }
@@ -2781,8 +2856,18 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 
     draw_bind_stages(b, 0);
     pb_use(pb_program(PB_VERTEX_PLAIN, s_pixel_now, plain_wanted));
-    ub_sync();
-    glDrawArrays(GL_TRIANGLES, s_draw_first, (GLsizei)out);
+    soft = soft_edges(b->state);
+    if (soft)
+        soft_step(b->state, 0);
+    else
+        ub_sync();
+    for (i = 0; i <= (uint32_t)soft; i++) {
+        if (i)
+            soft_step(b->state, 1);
+        glDrawArrays(GL_TRIANGLES, s_draw_first, (GLsizei)out);
+    }
+    if (soft)
+        soft_step(b->state, 2);
     draw_done(s, t, (uint32_t)(out / 3), probe_drew);
 }
 
@@ -2820,6 +2905,7 @@ static struct {
     uint32_t pixel_serial, layout_serial, constants_serial, vs_serial;
     int      vs_known;                /* vs_serial's fields below are set */
     int      two_d;                   /* 1: w is 1 throughout; -1: leave it to gl_draw */
+    int      skinning;                /* vs_serial's program moves bones */
     int      vertex;                  /* pb_vertex's handle, 0: not asked */
     GLuint   prog;                    /* the program with the pixel state's, in use */
     GlTarget *target;
@@ -2950,14 +3036,17 @@ static int raw_pixel_state(const Nv2aRawBatch *b)
 
 static int gl_draw_raw(const Nv2aRawBatch *b)
 {
-    int arrays = b->indices == NULL, two_d;
+    int arrays = b->indices == NULL, two_d, soft, k;
     GLenum mode = b->prim == 5 ? GL_TRIANGLES : b->prim == 6 ? GL_TRIANGLE_STRIP
                                                              : GL_TRIANGLE_FAN;
-    size_t at, ibytes = arrays ? 0 : (size_t)b->index_count * 2;
+    size_t at, ioff, ibytes = arrays ? 0 : (size_t)b->index_count * 2;
     uint32_t i, tris;
 
     if (!s_ready || !gl_ready())
         return 0;
+    if (!s_raw.vs_known || b->vs_serial != s_raw.vs_serial)
+        s_raw.skinning = program_is_skinning(b->vs);
+    s_skinned = s_raw.skinning;           /* for gl_draw too, if it gets the batch */
     /* The capture's draw records are of transformed vertices. */
     s_raw_waits = s_capture_left && s_capture_left < CAPTURE_FRAMES;
     if (s_raw_waits)
@@ -3026,25 +3115,40 @@ static int gl_draw_raw(const Nv2aRawBatch *b)
         }
     }
     s_raw.live = 1;
-    ub_sync();
+    soft = soft_edges(b->pixel->state);
+    if (soft)
+        soft_step(b->pixel->state, 0);
+    else
+        ub_sync();
 
     /* The vertices on a whole vertex of the ring, for the base vertex. */
     at = (s_vbo_head + b->stride - 1) / b->stride * b->stride;
     memcpy(s_vbo_ptr + at, b->vertices, b->vertex_bytes);
     s_vbo_head = (at + b->vertex_bytes + 3) & ~(size_t)3;
     if (arrays) {
-        glDrawArrays(mode, (GLint)(at / b->stride), (GLsizei)b->index_count);
+        for (k = 0; k <= soft; k++) {
+            if (k)
+                soft_step(b->pixel->state, 1);
+            glDrawArrays(mode, (GLint)(at / b->stride), (GLsizei)b->index_count);
+        }
     } else {
         uint16_t *o = (uint16_t *)(s_vbo_ptr + s_vbo_head);
         const uint32_t *ix = b->indices;
         uint32_t first = b->first, n = b->index_count;
         for (i = 0; i < n; i++)
             o[i] = (uint16_t)(ix[i] - first);
-        glDrawElementsBaseVertex(mode, (GLsizei)n, GL_UNSIGNED_SHORT,
-                                 (const void *)(uintptr_t)s_vbo_head,
-                                 (GLint)(at / b->stride));
-        s_vbo_head = (s_vbo_head + ibytes + 3) & ~(size_t)3;
+        ioff = s_vbo_head;
+        s_vbo_head = (s_vbo_head + ibytes + 3) & ~(size_t)3;   /* soft_step uploads there */
+        for (k = 0; k <= soft; k++) {
+            if (k)
+                soft_step(b->pixel->state, 1);
+            glDrawElementsBaseVertex(mode, (GLsizei)n, GL_UNSIGNED_SHORT,
+                                     (const void *)(uintptr_t)ioff,
+                                     (GLint)(at / b->stride));
+        }
     }
+    if (soft)
+        soft_step(b->pixel->state, 2);
 
     tris = mode == GL_TRIANGLES ? b->index_count / 3 : b->index_count - 2;
     s_cur_draws++;

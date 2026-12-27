@@ -32,6 +32,25 @@ the next step. Record failures here as well as successes.
 
 ## Log
 
+### 2026-12-27: pale fringe around hair
+
+- **Owner report:** slight aliasing around the player's hair, in front of some
+  backgrounds only.
+- **Cause:** the game's draw order, not antialiasing (NOTES, "Hair and draw
+  order"). Hair pixels wrote depth where they are see-through; the road, drawn
+  later, failed there and the sky showed.
+- **Fixed** in the renderer: the shadow pass over people no longer writes
+  depth, and people's soft-edged batches are drawn in two steps (solid part
+  with depth, soft part without). `THUG_GL_HAIR_FRINGE=1` is the A/B.
+- **Checked:** five captured New Jersey frames replayed at 4K, with 4x MSAA and
+  without: no fringe, and the hair stays soft. The skateboard's edge lost a thin
+  blue line and pedestrians' hair the same fringe. With the switch, the
+  picture is as before. Walk and GPU time per frame: no measurable change.
+  A scripted live run was clean.
+- **Not checked:** other levels, other hairstyles, Windows. With
+  `THUG_GL_RAW=0` (or a diagnosis switch that turns raw batches off) only the
+  shadow half applies: the renderer then cannot tell which batches are people.
+
 ### 2026-12-27: pedestrians at any distance
 
 - **Owner request:** people are only visible close by; can the port afford
