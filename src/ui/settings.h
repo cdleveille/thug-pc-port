@@ -33,6 +33,7 @@ typedef struct {
     int   volume;         /* master volume, 0-100                         THUG_VOLUME */
     int   mute_unfocused; /* silent while the window is in the background THUG_MUTE_UNFOCUSED */
     int   rumble;         /* vibration strength, 0 (off) - 100            THUG_RUMBLE */
+    int   flip_camera_x;  /* right stick left/right turns the camera the other way  THUG_FLIP_CAMERA_X */
     int   ui_upscale;     /* smooth text and icons (xBR)                  THUG_UI_UPSCALE */
     int   far_peds;       /* pedestrians drawn and awake at any distance  THUG_FAR_PEDS */
     /* Linux: SDL video on X11 (XWayland on a Wayland desktop) before

@@ -40,6 +40,7 @@
     100,    /* volume */                                            \
     0,      /* mute_unfocused */                                    \
     100,    /* rumble */                                            \
+    0,      /* flip_camera_x: as the game has it */                 \
     1,      /* ui_upscale: smooth text and icons */                 \
     1,      /* far_peds: pedestrians at any distance */             \
     0,      /* x11: Wayland first (Linux) */                        \
@@ -200,6 +201,7 @@ static const Item k_items[] = {
     { "volume",           "THUG_VOLUME",        0, &g_thug_settings.volume },
     { "mute_in_background", "THUG_MUTE_UNFOCUSED", 0, &g_thug_settings.mute_unfocused },
     { "vibration",        "THUG_RUMBLE",        0, &g_thug_settings.rumble },
+    { "flip_camera_left_right", "THUG_FLIP_CAMERA_X", 0, &g_thug_settings.flip_camera_x },
     { "smooth_text_and_icons", "THUG_UI_UPSCALE", 0, &g_thug_settings.ui_upscale },
     { "distant_people",   "THUG_FAR_PEDS",      0, &g_thug_settings.far_peds },
 #if defined(__linux__)

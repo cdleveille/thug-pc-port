@@ -85,6 +85,24 @@ int main(int argc, char **argv)
     thug_settings_load();
     CHECK(g_thug_settings.aspect_auto && fabsf(g_thug_settings.aspect - 1.6f) < 0.001f);
 
+    /* The flipped camera: off unless asked for, kept in the file, and off
+     * again with the defaults. */
+    CHECK(!g_thug_settings.flip_camera_x);
+    put_env("THUG_FLIP_CAMERA_X", "");
+    write_file("flip_camera_left_right = 1\n");
+    thug_settings_load();
+    CHECK(g_thug_settings.flip_camera_x == 1);
+    CHECK(thug_settings_save() == 0);
+    found = 0;
+    f = fopen(thug_settings_path(), "r");
+    while (f && fgets(line, sizeof line, f))
+        found |= !strcmp(line, "flip_camera_left_right = 1\n");
+    if (f)
+        fclose(f);
+    CHECK(found);
+    thug_settings_reset();
+    CHECK(!g_thug_settings.flip_camera_x);
+
     if (!s_failed)
         puts("settings: ok");
     return s_failed;

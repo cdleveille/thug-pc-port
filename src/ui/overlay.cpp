@@ -790,6 +790,18 @@ static void draw_settings(const Nv2aGlFrameInfo &fi, int dw, int dh)
         }
     }
 
+    {
+        bool fx = S.flip_camera_x != 0;
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Flip camera left/right");
+        help_marker("The game turns the camera right when the right stick goes left, "
+                    "and left when it goes right. On, the camera turns the way the "
+                    "stick is pushed. Off is the original.");
+        ImGui::SameLine(label_w);
+        if (ImGui::Checkbox("##flipcamx", &fx))
+            S.flip_camera_x = fx;
+    }
+
     /* ---- Game ---- */
     ImGui::SeparatorText("Game");
     {

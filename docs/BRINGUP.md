@@ -32,6 +32,23 @@ the next step. Record failures here as well as successes.
 
 ## Log
 
+### 2026-12-27: flipping the camera's left and right
+
+- **Owner request:** the right stick turns the camera the opposite way; a
+  setting to flip it, off by default.
+- **Cause:** the game's own convention, not the port.
+- **Changed:** `sub_0003F5B0` (skating) and `sub_0004E940` (on foot) replaced
+  (OVERRIDES); "Flip camera left/right" in
+  the overlay (`THUG_FLIP_CAMERA_X`, settings key `flip_camera_left_right`).
+  Only the camera's heading changes, not what else reads the stick.
+- **Checked:** scripted free skate in New Jersey, the heading logged each frame:
+  stick right gives +3.0 with the old build and with the setting off, -3.0 with
+  it on, and the reverse for left. Tilt is the same in all three. On foot
+  (`white` or `black` gets off the board), stick right for 1.5 s turns the
+  camera +220 degrees (old build), +229 (off) and -226 (on), and the reverse
+  for left.
+- **Not checked:** a real pad, two players, Windows.
+
 ### 2026-12-27: pale fringe around hair
 
 - **Owner report:** slight aliasing around the player's hair, in front of some

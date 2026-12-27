@@ -420,6 +420,129 @@ void sub_00048000(void)
     g_esp += 4;                         /* `ret` */
 }
 
+/* One look-around angle, easing towards what the stick asks for. */
+static void look_ease(uint32_t angle, float target, float seconds)
+{
+    const float left = target - MEMF(angle);
+
+    if (fabsf(left) > MEMF(0x209CE0))
+        MEMF(angle) += left * seconds * MEMF(0x209CE4);
+    else
+        MEMF(angle) = target;
+}
+
+/* The camera's look-around from the right stick (Neversoft's
+ * CCameraLookAroundComponent), once a frame: tilt +0x20 and heading +0x24,
+ * which the skater's camera adds to its own. (On foot the camera reads the
+ * stick itself: sub_0004E940 below.) +0x18
+ * holds the angles where they are (toggled by a press of the stick), +0x19 is
+ * a script's override: it moves them to +0x2C and +0x30 in +0x3C seconds.
+ *
+ * With "Flip camera left/right" on (THUG_FLIP_CAMERA_X, the overlay), the
+ * stick's X counts the other way. Only here: whatever else reads the stick,
+ * and the scripts' own headings, stay as they are.
+ *
+ * Original: thiscall, no arguments, plain `ret`. */
+void sub_0003F5B0(void)
+{
+    void sub_000226F0(void);    /* a script's integer: cdecl (name, assert) */
+    void sub_00011960(void);    /* debug print: cdecl (text) */
+    void sub_000FF690(void);    /* clears a button's trigger: thiscall () */
+    void sub_0001F4B0(void);    /* runs a script: cdecl (name, 4 more) */
+    const uint32_t look = g_ecx;
+    uint32_t pad = MEM32(look + 0x40);
+    float seconds;
+    int i;
+
+    PUSH32(g_esp, 0);
+    PUSH32(g_esp, 0x702247A5u);
+    PUSH32(g_esp, 0x0003F5C3u);
+    sub_000226F0();
+    g_esp += 8;
+    pad += g_eax ? 0x258 : 0x20;
+
+    PUSH32(g_esp, 1);
+    PUSH32(g_esp, 0xF3E055E1u);
+    PUSH32(g_esp, 0x0003F5E4u);
+    sub_000226F0();
+    g_esp += 8;
+    if (!g_eax && MEM8(pad + 0x1F0)) {
+        PUSH32(g_esp, 0x209CF0u);
+        PUSH32(g_esp, 0x0003F5FFu);
+        sub_00011960();
+        g_esp += 4;
+        g_ecx = pad + 0x1E0;
+        PUSH32(g_esp, 0x0003F60Du);
+        sub_000FF690();
+        for (i = 0; i < 4; i++)
+            PUSH32(g_esp, 0);
+        PUSH32(g_esp, MEM32(MEM32(look + 0xC) + 0x14) == 0x967C138Cu /* "skatercam0" */
+                          ? 0x60871393u /* "UserSelectSelect" */ : 0xA1B1146Du);
+        PUSH32(g_esp, 0x0003F632u);
+        sub_0001F4B0();
+        g_esp += 20;
+    }
+
+    if (MEM8(pad + 0x130)) {
+        MEM8(look + 0x18) = !MEM8(look + 0x18);
+        g_ecx = pad + 0x120;
+        PUSH32(g_esp, 0x0003F655u);
+        sub_000FF690();
+    }
+
+    seconds = (float)frame_length();
+    if (!MEM8(look + 0x18) && !MEM8(look + 0x19)) {
+        const float y = MEMF(pad + 0x214);
+        float x = MEMF(pad + 0x210);
+
+        if (g_thug_settings.flip_camera_x)
+            x = -x;
+        look_ease(look + 0x20, y * (y < 0.0f ? MEMF(0x209CEC) : MEMF(0x208388))
+                                 * MEMF(0x209CE8), seconds);
+        look_ease(look + 0x24, x * MEMF(0x209580), seconds);
+    }
+    if (MEM8(look + 0x19) && MEMF(look + 0x3C) > 0.0f) {
+        const float left = MEMF(look + 0x3C);
+
+        if (left > seconds) {
+            MEMF(look + 0x24) += MEMF(look + 0x38) * seconds;
+            MEMF(look + 0x20) += MEMF(look + 0x34) * seconds;
+            MEMF(look + 0x3C) = left - seconds;
+        } else {
+            MEMF(look + 0x24) = MEMF(look + 0x30);
+            MEMF(look + 0x20) = MEMF(look + 0x2C);
+            MEMF(look + 0x3C) = 0.0f;
+        }
+    }
+    g_esp += 4;                         /* `ret` */
+}
+
+/* Turns a direction about the vertical by an angle in radians.
+ *
+ * The walking camera (sub_0004EDD0) turns the way it wants to face by its
+ * control rate times the right stick's X, through this. "Flip camera
+ * left/right" turns that call the other way; the two other callers are not
+ * the stick's.
+ *
+ * Original: thiscall (float angle), `ret 4`, eax = the vector. */
+void sub_0004E940(void)
+{
+    const uint32_t v = g_ecx;
+    const int stick = MEM32(g_esp) == 0x0004F19Fu;
+    float angle = MEMF(g_esp + 4), s, c, x, z;
+
+    if (stick && g_thug_settings.flip_camera_x)
+        angle = -angle;
+    s = (float)sin(angle);
+    c = (float)cos(angle);
+    x = MEMF(v);
+    z = MEMF(v + 8);
+    MEMF(v) = c * x + s * z;
+    MEMF(v + 8) = c * z - s * x;
+    g_eax = v;
+    g_esp += 8;                         /* `ret 4` */
+}
+
 /* How far behind the skater the camera is, and how high: the mode's, times a
  * zoom for what the skater does (+0xF8: big air, a grind, a lip trick), which
  * +0xF4 follows by a fixed part (+0xFC) of what is left each frame. That is

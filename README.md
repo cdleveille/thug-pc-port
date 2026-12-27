@@ -60,7 +60,8 @@ overlay:
   equally fast. With fractional scaling X11 can look softer, if the desktop
   scales X11 programs itself).
 - **Audio:** volume, and muting while the window is in the background.
-- **Controller:** vibration strength.
+- **Controller:** vibration strength, and flipping the right stick's left and
+  right for the camera (off by default: the game turns it the opposite way).
 - **Game:** the original 60 Hz timing, distant people (pedestrians are drawn
   and keep moving at any distance; the Xbox game hides most of them at 150
   feet), an FPS counter.
@@ -109,6 +110,7 @@ The variables below override the saved settings for one run.
 | `THUG_VOLUME=<n>` | Master volume, 0 to 100 (default 100) |
 | `THUG_MUTE_UNFOCUSED=1` | Silent while the window is in the background |
 | `THUG_RUMBLE=<n>` | Vibration strength, 0 (off) to 100 (default 100) |
+| `THUG_FLIP_CAMERA_X=1` | The right stick turns the camera the way it is pushed; the game's own left and right are reversed (default 0) |
 | `THUG_VBLANK_TIMING=1` | The original 60 Hz game timing (runs fast above 60 fps) |
 | `RECOMP_PB_GL=0` | The old CPU renderer (slow) |
 
